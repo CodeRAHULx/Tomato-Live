@@ -1,5 +1,0 @@
-/bin/
-/.env
-*.exe
-*.test
-coverage.out
