@@ -9,4 +9,7 @@
 
 - Added a JSON error response for unknown routes.
 - Added a test for the not-found status and response body.
+- Added the order status state machine and transition tests.
+- Orders may be cancelled only while `PLACED`; later transitions follow the
+  forward lifecycle.
 
