@@ -3,12 +3,15 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
 
 	"github.com/CodeRAHULx/Tomato-Live/internal/orders"
 )
+
+const maxOrderRequestBytes = 1 << 20
 
 func NewHandler(repositories ...orders.Repository) http.Handler {
 	mux := http.NewServeMux()
@@ -166,8 +169,16 @@ func deleteOrder(repository orders.Repository) http.HandlerFunc {
 
 func decodeOrderRequest(r *http.Request) (orderRequest, error) {
 	var request orderRequest
-	decoder := json.NewDecoder(r.Body)
+	decoder := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxOrderRequestBytes))
+	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
+		return orderRequest{}, err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return orderRequest{}, errors.New("request body must contain one JSON value")
+		}
 		return orderRequest{}, err
 	}
 	return request, nil

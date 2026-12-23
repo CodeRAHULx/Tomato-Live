@@ -89,3 +89,25 @@ func TestOrderTransitionConflict(t *testing.T) {
 		t.Fatalf("status = %d, want %d", update.Code, http.StatusConflict)
 	}
 }
+
+func TestCreateOrderRejectsInvalidJSONBody(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"unknown field", `{"customer":"Alice","unexpected":true}`},
+		{"multiple JSON values", `{"customer":"Alice"} {}`},
+		{"oversized body", `{"customer":"Alice"}` + strings.Repeat(" ", maxOrderRequestBytes)},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			NewHandler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(test.body)))
+
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want %d; body = %q", response.Code, http.StatusBadRequest, response.Body.String())
+			}
+		})
+	}
+}

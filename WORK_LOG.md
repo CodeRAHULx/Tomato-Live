@@ -21,3 +21,10 @@
 - Added order validation for required identifiers, customer details, and known
   statuses, with repository and model tests.
 
+## Day 4 — 2026-12-24
+
+- Restricted order request bodies to known JSON fields, a single JSON value,
+  and a 1 MiB maximum.
+- Added request validation tests for unknown fields, trailing values, and
+  oversized bodies.
+
