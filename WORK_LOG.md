@@ -27,4 +27,8 @@
   and a 1 MiB maximum.
 - Added request validation tests for unknown fields, trailing values, and
   oversized bodies.
+- Added required `Idempotency-Key` handling for order creation, with atomic
+  replay and key-conflict checks on the in-memory repository.
+- Added tests for missing keys, replays, conflicts, and parallel duplicate
+  requests. This in-memory idempotency state does not survive a restart.
 

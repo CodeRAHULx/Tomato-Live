@@ -21,14 +21,19 @@ func NewHandler(repositories ...orders.Repository) http.Handler {
 	}
 
 	mux.HandleFunc("GET /healthz", health)
-	mux.HandleFunc("POST /orders", createOrder(repository))
-	mux.HandleFunc("GET /orders", listOrders(repository))
-	mux.HandleFunc("GET /orders/{id}", getOrder(repository))
-	mux.HandleFunc("PUT /orders/{id}", updateOrder(repository))
-	mux.HandleFunc("PATCH /orders/{id}", updateOrder(repository))
-	mux.HandleFunc("DELETE /orders/{id}", deleteOrder(repository))
+	registerOrderRoutes(mux, "/orders", repository)
+	registerOrderRoutes(mux, "/api/orders", repository)
 	mux.HandleFunc("/", notFound)
 	return mux
+}
+
+func registerOrderRoutes(mux *http.ServeMux, path string, repository orders.Repository) {
+	mux.HandleFunc("POST "+path, createOrder(repository))
+	mux.HandleFunc("GET "+path, listOrders(repository))
+	mux.HandleFunc("GET "+path+"/{id}", getOrder(repository))
+	mux.HandleFunc("PUT "+path+"/{id}", updateOrder(repository))
+	mux.HandleFunc("PATCH "+path+"/{id}", updateOrder(repository))
+	mux.HandleFunc("DELETE "+path+"/{id}", deleteOrder(repository))
 }
 
 func health(w http.ResponseWriter, _ *http.Request) {
@@ -70,11 +75,19 @@ func createOrder(repository orders.Repository) http.HandlerFunc {
 			return
 		}
 
-		order, err := repository.Create(orders.Order{
+		order, _, err := repository.CreateIdempotent(r.Header.Get("Idempotency-Key"), orders.Order{
 			Customer:     customer,
 			CustomerName: customer,
 			Status:       orders.StatusPlaced,
 		})
+		if errors.Is(err, orders.ErrInvalidIdempotencyKey) {
+			writeError(w, http.StatusBadRequest, "validation_error", "a valid Idempotency-Key header is required")
+			return
+		}
+		if errors.Is(err, orders.ErrIdempotencyConflict) {
+			writeError(w, http.StatusConflict, "idempotency_conflict", err.Error())
+			return
+		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "could not create order")
 			return

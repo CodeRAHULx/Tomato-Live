@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -40,8 +41,7 @@ func TestNotFoundUsesJSONError(t *testing.T) {
 func TestOrderCRUD(t *testing.T) {
 	handler := NewHandler()
 
-	create := httptest.NewRecorder()
-	handler.ServeHTTP(create, httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{"customer":"Alice"}`)))
+	create := postOrder(handler, "/orders", "crud-order", `{"customer":"Alice"}`)
 	if create.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, want %d", create.Code, http.StatusCreated)
 	}
@@ -80,8 +80,10 @@ func TestOrderCRUD(t *testing.T) {
 func TestOrderTransitionConflict(t *testing.T) {
 	handler := NewHandler()
 
-	create := httptest.NewRecorder()
-	handler.ServeHTTP(create, httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(`{"customer":"Alice"}`)))
+	create := postOrder(handler, "/orders", "transition-order", `{"customer":"Alice"}`)
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, want %d", create.Code, http.StatusCreated)
+	}
 
 	update := httptest.NewRecorder()
 	handler.ServeHTTP(update, httptest.NewRequest(http.MethodPatch, "/orders/1", strings.NewReader(`{"status":"DELIVERED"}`)))
@@ -103,11 +105,88 @@ func TestCreateOrderRejectsInvalidJSONBody(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
-			NewHandler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(test.body)))
+			NewHandler().ServeHTTP(response, newCreateOrderRequest("/orders", "invalid-json", test.body))
 
 			if response.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body = %q", response.Code, http.StatusBadRequest, response.Body.String())
 			}
 		})
 	}
+}
+
+func TestCreateOrderIdempotency(t *testing.T) {
+	handler := NewHandler()
+
+	missingKey := httptest.NewRecorder()
+	handler.ServeHTTP(missingKey, newCreateOrderRequest("/api/orders", "", `{"customer":"Alice"}`))
+	if missingKey.Code != http.StatusBadRequest {
+		t.Fatalf("missing key status = %d, want %d", missingKey.Code, http.StatusBadRequest)
+	}
+
+	first := postOrder(handler, "/api/orders", "request-1", `{"customer":"Alice"}`)
+	replay := postOrder(handler, "/api/orders", "request-1", `{"customer":"Alice"}`)
+	if first.Code != http.StatusCreated || replay.Code != http.StatusCreated {
+		t.Fatalf("create/replay statuses = %d/%d, want %d/%d", first.Code, replay.Code, http.StatusCreated, http.StatusCreated)
+	}
+	if first.Body.String() != replay.Body.String() {
+		t.Fatalf("replayed body = %q, want original body %q", replay.Body.String(), first.Body.String())
+	}
+
+	conflict := postOrder(handler, "/api/orders", "request-1", `{"customer":"Bob"}`)
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("reused key with different data status = %d, want %d", conflict.Code, http.StatusConflict)
+	}
+
+	list := httptest.NewRecorder()
+	handler.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/api/orders", nil))
+	if strings.Count(list.Body.String(), `"id":`) != 1 {
+		t.Fatalf("order list = %q, want exactly one order", list.Body.String())
+	}
+}
+
+func TestConcurrentCreateOrderIdempotency(t *testing.T) {
+	handler := NewHandler()
+	const requestCount = 20
+	responses := make([]*httptest.ResponseRecorder, requestCount)
+	var wait sync.WaitGroup
+
+	for index := range responses {
+		wait.Add(1)
+		go func(index int) {
+			defer wait.Done()
+			responses[index] = httptest.NewRecorder()
+			handler.ServeHTTP(responses[index], newCreateOrderRequest("/api/orders", "shared-key", `{"customer":"Alice"}`))
+		}(index)
+	}
+	wait.Wait()
+
+	firstBody := responses[0].Body.String()
+	for index, response := range responses {
+		if response.Code != http.StatusCreated {
+			t.Errorf("request %d status = %d, want %d", index, response.Code, http.StatusCreated)
+		}
+		if response.Body.String() != firstBody {
+			t.Errorf("request %d received a different order: %q", index, response.Body.String())
+		}
+	}
+
+	list := httptest.NewRecorder()
+	handler.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/api/orders", nil))
+	if strings.Count(list.Body.String(), `"id":`) != 1 {
+		t.Fatalf("order list = %q, want exactly one order", list.Body.String())
+	}
+}
+
+func postOrder(handler http.Handler, path, key, body string) *httptest.ResponseRecorder {
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, newCreateOrderRequest(path, key, body))
+	return response
+}
+
+func newCreateOrderRequest(path, key, body string) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	if key != "" {
+		request.Header.Set("Idempotency-Key", key)
+	}
+	return request
 }

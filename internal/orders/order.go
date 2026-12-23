@@ -21,10 +21,12 @@ const (
 )
 
 var (
-	ErrUnknownStatus     = errors.New("unknown order status")
-	ErrInvalidTransition = errors.New("invalid order status transition")
-	ErrInvalidOrder      = errors.New("invalid order")
-	ErrNotFound          = errors.New("order not found")
+	ErrUnknownStatus         = errors.New("unknown order status")
+	ErrInvalidTransition     = errors.New("invalid order status transition")
+	ErrInvalidOrder          = errors.New("invalid order")
+	ErrNotFound              = errors.New("order not found")
+	ErrInvalidIdempotencyKey = errors.New("invalid idempotency key")
+	ErrIdempotencyConflict   = errors.New("idempotency key reused with different order data")
 )
 
 type Order struct {
@@ -49,21 +51,30 @@ func (order Order) Validate() error {
 
 type Repository interface {
 	Create(order Order) (Order, error)
+	CreateIdempotent(key string, order Order) (Order, bool, error)
 	Get(id string) (Order, error)
 	List() ([]Order, error)
 	Update(order Order) (Order, error)
 	Delete(id string) error
 }
 
+type idempotencyRecord struct {
+	customer string
+	status   Status
+	order    Order
+}
+
 type InMemoryRepository struct {
-	mu     sync.RWMutex
-	orders map[string]Order
-	nextID uint64
+	mu             sync.RWMutex
+	orders         map[string]Order
+	idempotencyMap map[string]idempotencyRecord
+	nextID         uint64
 }
 
 func NewInMemoryRepository() *InMemoryRepository {
 	return &InMemoryRepository{
-		orders: make(map[string]Order),
+		orders:         make(map[string]Order),
+		idempotencyMap: make(map[string]idempotencyRecord),
 	}
 }
 
@@ -75,6 +86,46 @@ func (repository *InMemoryRepository) Create(order Order) (Order, error) {
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
 
+	return repository.createLocked(order)
+}
+
+func (repository *InMemoryRepository) CreateIdempotent(key string, order Order) (Order, bool, error) {
+	key = strings.TrimSpace(key)
+	if key == "" || len(key) > 200 {
+		return Order{}, false, ErrInvalidIdempotencyKey
+	}
+
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
+
+	if order.Status == "" {
+		order.Status = StatusPlaced
+	}
+	customer := strings.TrimSpace(order.Customer)
+	if customer == "" {
+		customer = strings.TrimSpace(order.CustomerName)
+	}
+
+	if existing, ok := repository.idempotencyMap[key]; ok {
+		if existing.customer != customer || existing.status != order.Status {
+			return Order{}, false, ErrIdempotencyConflict
+		}
+		return existing.order, true, nil
+	}
+
+	created, err := repository.createLocked(order)
+	if err != nil {
+		return Order{}, false, err
+	}
+	repository.idempotencyMap[key] = idempotencyRecord{
+		customer: customer,
+		status:   created.Status,
+		order:    created,
+	}
+	return created, false, nil
+}
+
+func (repository *InMemoryRepository) createLocked(order Order) (Order, error) {
 	if order.Status == "" {
 		order.Status = StatusPlaced
 	}
