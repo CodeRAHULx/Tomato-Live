@@ -39,3 +39,48 @@ func TestTransitionRules(t *testing.T) {
 		})
 	}
 }
+
+func TestOrderValidate(t *testing.T) {
+	validOrder := Order{
+		ID:       "order-1",
+		Customer: "Alice",
+		Status:   StatusPlaced,
+	}
+	tests := []struct {
+		name    string
+		order   Order
+		wantErr error
+	}{
+		{"valid order", validOrder, nil},
+		{"missing id", Order{Customer: "Alice", Status: StatusPlaced}, ErrInvalidOrder},
+		{"missing customer", Order{ID: "order-1", Status: StatusPlaced}, ErrInvalidOrder},
+		{"blank customer", Order{ID: "order-1", Customer: " ", Status: StatusPlaced}, ErrInvalidOrder},
+		{"customer name accepted", Order{ID: "order-1", CustomerName: "Alice", Status: StatusPlaced}, nil},
+		{"unknown status", Order{ID: "order-1", Customer: "Alice", Status: "UNKNOWN"}, ErrUnknownStatus},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := test.order.Validate()
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("error = %v, want %v", err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestRepositoryRejectsInvalidOrder(t *testing.T) {
+	repository := NewInMemoryRepository()
+
+	if _, err := repository.Create(Order{}); !errors.Is(err, ErrInvalidOrder) {
+		t.Fatalf("create error = %v, want %v", err, ErrInvalidOrder)
+	}
+
+	order, err := repository.Create(Order{Customer: "Alice"})
+	if err != nil {
+		t.Fatalf("create valid order: %v", err)
+	}
+	if order.ID != "1" {
+		t.Fatalf("id = %q, want %q after rejected order", order.ID, "1")
+	}
+}

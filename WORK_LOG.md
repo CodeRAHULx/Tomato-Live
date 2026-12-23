@@ -13,3 +13,11 @@
 - Orders may be cancelled only while `PLACED`; later transitions follow the
   forward lifecycle.
 
+## Day 3 — 2026-12-23
+
+- Added a concurrency-safe in-memory order repository.
+- Added JSON create, list, get, update, and delete endpoints under `/orders`.
+- Added status transition validation and order not-found responses.
+- Added order validation for required identifiers, customer details, and known
+  statuses, with repository and model tests.
+
