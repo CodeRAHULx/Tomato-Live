@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"context"
 	"errors"
 	"testing"
 )
@@ -72,15 +73,36 @@ func TestOrderValidate(t *testing.T) {
 func TestRepositoryRejectsInvalidOrder(t *testing.T) {
 	repository := NewInMemoryRepository()
 
-	if _, err := repository.Create(Order{}); !errors.Is(err, ErrInvalidOrder) {
+	if _, err := repository.Create(context.Background(), Order{}); !errors.Is(err, ErrInvalidOrder) {
 		t.Fatalf("create error = %v, want %v", err, ErrInvalidOrder)
 	}
 
-	order, err := repository.Create(Order{Customer: "Alice"})
+	order, err := repository.Create(context.Background(), Order{Customer: "Alice"})
 	if err != nil {
 		t.Fatalf("create valid order: %v", err)
 	}
 	if order.ID != "1" {
 		t.Fatalf("id = %q, want %q after rejected order", order.ID, "1")
+	}
+}
+
+func TestRepositoryRejectsStaleUpdate(t *testing.T) {
+	repository := NewInMemoryRepository()
+	ctx := context.Background()
+	created, err := repository.Create(ctx, Order{Customer: "Alice"})
+	if err != nil {
+		t.Fatalf("create order: %v", err)
+	}
+
+	accepted := created
+	accepted.Status = StatusAccepted
+	if _, err := repository.Update(ctx, accepted, StatusPlaced); err != nil {
+		t.Fatalf("update order: %v", err)
+	}
+
+	cancelled := created
+	cancelled.Status = StatusCancelled
+	if _, err := repository.Update(ctx, cancelled, StatusPlaced); !errors.Is(err, ErrOrderConflict) {
+		t.Fatalf("stale update error = %v, want %v", err, ErrOrderConflict)
 	}
 }

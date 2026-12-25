@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -25,9 +26,13 @@ var (
 	ErrInvalidTransition     = errors.New("invalid order status transition")
 	ErrInvalidOrder          = errors.New("invalid order")
 	ErrNotFound              = errors.New("order not found")
+	ErrInvalidPagination     = errors.New("invalid order pagination")
+	ErrOrderConflict         = errors.New("order changed concurrently")
 	ErrInvalidIdempotencyKey = errors.New("invalid idempotency key")
 	ErrIdempotencyConflict   = errors.New("idempotency key reused with different order data")
 )
+
+const MaxPageSize = 100
 
 type Order struct {
 	ID           string `json:"id"`
@@ -50,12 +55,12 @@ func (order Order) Validate() error {
 }
 
 type Repository interface {
-	Create(order Order) (Order, error)
-	CreateIdempotent(key string, order Order) (Order, bool, error)
-	Get(id string) (Order, error)
-	List() ([]Order, error)
-	Update(order Order) (Order, error)
-	Delete(id string) error
+	Create(ctx context.Context, order Order) (Order, error)
+	CreateIdempotent(ctx context.Context, key string, order Order) (Order, bool, error)
+	Get(ctx context.Context, id string) (Order, error)
+	List(ctx context.Context, afterID int64, limit int) ([]Order, error)
+	Update(ctx context.Context, order Order, expectedStatus Status) (Order, error)
+	Delete(ctx context.Context, id string) error
 }
 
 type idempotencyRecord struct {
@@ -78,18 +83,14 @@ func NewInMemoryRepository() *InMemoryRepository {
 	}
 }
 
-func NewRepository() *InMemoryRepository {
-	return NewInMemoryRepository()
-}
-
-func (repository *InMemoryRepository) Create(order Order) (Order, error) {
+func (repository *InMemoryRepository) Create(_ context.Context, order Order) (Order, error) {
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
 
 	return repository.createLocked(order)
 }
 
-func (repository *InMemoryRepository) CreateIdempotent(key string, order Order) (Order, bool, error) {
+func (repository *InMemoryRepository) CreateIdempotent(_ context.Context, key string, order Order) (Order, bool, error) {
 	key = strings.TrimSpace(key)
 	if key == "" || len(key) > 200 {
 		return Order{}, false, ErrInvalidIdempotencyKey
@@ -138,7 +139,7 @@ func (repository *InMemoryRepository) createLocked(order Order) (Order, error) {
 	return order, nil
 }
 
-func (repository *InMemoryRepository) Get(id string) (Order, error) {
+func (repository *InMemoryRepository) Get(_ context.Context, id string) (Order, error) {
 	repository.mu.RLock()
 	defer repository.mu.RUnlock()
 
@@ -149,13 +150,19 @@ func (repository *InMemoryRepository) Get(id string) (Order, error) {
 	return order, nil
 }
 
-func (repository *InMemoryRepository) List() ([]Order, error) {
+func (repository *InMemoryRepository) List(_ context.Context, afterID int64, limit int) ([]Order, error) {
+	if afterID < 0 || limit < 1 || limit > MaxPageSize {
+		return nil, ErrInvalidPagination
+	}
 	repository.mu.RLock()
 	defer repository.mu.RUnlock()
 
 	result := make([]Order, 0, len(repository.orders))
 	for _, order := range repository.orders {
-		result = append(result, order)
+		id, err := strconv.ParseInt(order.ID, 10, 64)
+		if err == nil && id > afterID {
+			result = append(result, order)
+		}
 	}
 	sort.Slice(result, func(i, j int) bool {
 		left, leftErr := strconv.ParseUint(result[i].ID, 10, 64)
@@ -165,10 +172,13 @@ func (repository *InMemoryRepository) List() ([]Order, error) {
 		}
 		return result[i].ID < result[j].ID
 	})
+	if len(result) > limit+1 {
+		result = result[:limit+1]
+	}
 	return result, nil
 }
 
-func (repository *InMemoryRepository) Update(order Order) (Order, error) {
+func (repository *InMemoryRepository) Update(_ context.Context, order Order, expectedStatus Status) (Order, error) {
 	if err := order.Validate(); err != nil {
 		return Order{}, err
 	}
@@ -176,14 +186,18 @@ func (repository *InMemoryRepository) Update(order Order) (Order, error) {
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
 
-	if _, ok := repository.orders[order.ID]; !ok {
+	current, ok := repository.orders[order.ID]
+	if !ok {
 		return Order{}, ErrNotFound
+	}
+	if current.Status != expectedStatus {
+		return Order{}, ErrOrderConflict
 	}
 	repository.orders[order.ID] = order
 	return order, nil
 }
 
-func (repository *InMemoryRepository) Delete(id string) error {
+func (repository *InMemoryRepository) Delete(_ context.Context, id string) error {
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
 

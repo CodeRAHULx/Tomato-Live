@@ -1,16 +1,20 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/CodeRAHULx/Tomato-Live/internal/orders"
 )
 
 func TestHealth(t *testing.T) {
 	response := httptest.NewRecorder()
-	NewHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	testHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
@@ -23,9 +27,79 @@ func TestHealth(t *testing.T) {
 	}
 }
 
+func TestReadiness(t *testing.T) {
+	tests := []struct {
+		name       string
+		check      func(context.Context) error
+		wantStatus int
+	}{
+		{"ready", func(context.Context) error { return nil }, http.StatusOK},
+		{"dependency unavailable", func(context.Context) error { return errors.New("database unavailable") }, http.StatusServiceUnavailable},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			NewHandlerWithReadiness(orders.NewInMemoryRepository(), test.check).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if response.Code != test.wantStatus {
+				t.Fatalf("status = %d, want %d", response.Code, test.wantStatus)
+			}
+		})
+	}
+}
+
+func TestRequestLoggingRecoversPanics(t *testing.T) {
+	handler := requestLogging(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("unexpected")
+	}))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/panic", nil))
+
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusInternalServerError)
+	}
+	if !strings.Contains(response.Body.String(), `"code":"internal_error"`) {
+		t.Fatalf("body = %q, want generic internal error", response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "unexpected") {
+		t.Fatalf("body exposed panic details: %q", response.Body.String())
+	}
+}
+
+func TestListOrdersPagination(t *testing.T) {
+	handler := testHandler()
+	for index, customer := range []string{"Alice", "Bob", "Carol"} {
+		response := postOrder(handler, "/orders", "page-"+customer, `{"customer":"`+customer+`"}`)
+		if response.Code != http.StatusCreated {
+			t.Fatalf("create order %d status = %d, want %d", index, response.Code, http.StatusCreated)
+		}
+	}
+
+	firstPage := httptest.NewRecorder()
+	handler.ServeHTTP(firstPage, httptest.NewRequest(http.MethodGet, "/orders?limit=2", nil))
+	if firstPage.Code != http.StatusOK {
+		t.Fatalf("first page status = %d, want %d", firstPage.Code, http.StatusOK)
+	}
+	if got := strings.Count(firstPage.Body.String(), `"id":`); got != 2 {
+		t.Fatalf("first page item count = %d, want 2", got)
+	}
+	if cursor := firstPage.Header().Get("X-Next-Cursor"); cursor != "2" {
+		t.Fatalf("next cursor = %q, want %q", cursor, "2")
+	}
+
+	secondPage := httptest.NewRecorder()
+	handler.ServeHTTP(secondPage, httptest.NewRequest(http.MethodGet, "/orders?limit=2&after_id=2", nil))
+	if got := strings.Count(secondPage.Body.String(), `"id":`); got != 1 {
+		t.Fatalf("second page item count = %d, want 1", got)
+	}
+	if cursor := secondPage.Header().Get("X-Next-Cursor"); cursor != "" {
+		t.Fatalf("unexpected next cursor = %q", cursor)
+	}
+}
+
 func TestNotFoundUsesJSONError(t *testing.T) {
 	response := httptest.NewRecorder()
-	NewHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/missing", nil))
+	testHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/missing", nil))
 
 	if response.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusNotFound)
@@ -39,7 +113,7 @@ func TestNotFoundUsesJSONError(t *testing.T) {
 }
 
 func TestOrderCRUD(t *testing.T) {
-	handler := NewHandler()
+	handler := testHandler()
 
 	create := postOrder(handler, "/orders", "crud-order", `{"customer":"Alice"}`)
 	if create.Code != http.StatusCreated {
@@ -78,7 +152,7 @@ func TestOrderCRUD(t *testing.T) {
 }
 
 func TestOrderTransitionConflict(t *testing.T) {
-	handler := NewHandler()
+	handler := testHandler()
 
 	create := postOrder(handler, "/orders", "transition-order", `{"customer":"Alice"}`)
 	if create.Code != http.StatusCreated {
@@ -105,7 +179,7 @@ func TestCreateOrderRejectsInvalidJSONBody(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
-			NewHandler().ServeHTTP(response, newCreateOrderRequest("/orders", "invalid-json", test.body))
+			testHandler().ServeHTTP(response, newCreateOrderRequest("/orders", "invalid-json", test.body))
 
 			if response.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want %d; body = %q", response.Code, http.StatusBadRequest, response.Body.String())
@@ -115,7 +189,7 @@ func TestCreateOrderRejectsInvalidJSONBody(t *testing.T) {
 }
 
 func TestCreateOrderIdempotency(t *testing.T) {
-	handler := NewHandler()
+	handler := testHandler()
 
 	missingKey := httptest.NewRecorder()
 	handler.ServeHTTP(missingKey, newCreateOrderRequest("/api/orders", "", `{"customer":"Alice"}`))
@@ -145,7 +219,7 @@ func TestCreateOrderIdempotency(t *testing.T) {
 }
 
 func TestConcurrentCreateOrderIdempotency(t *testing.T) {
-	handler := NewHandler()
+	handler := testHandler()
 	const requestCount = 20
 	responses := make([]*httptest.ResponseRecorder, requestCount)
 	var wait sync.WaitGroup
@@ -189,4 +263,8 @@ func newCreateOrderRequest(path, key, body string) *http.Request {
 		request.Header.Set("Idempotency-Key", key)
 	}
 	return request
+}
+
+func testHandler() http.Handler {
+	return NewHandler(orders.NewInMemoryRepository())
 }
