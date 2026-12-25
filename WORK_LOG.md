@@ -32,3 +32,16 @@
 - Added tests for missing keys, replays, conflicts, and parallel duplicate
   requests. This in-memory idempotency state does not survive a restart.
 
+## Day 5 — 2026-12-25
+
+- Replaced the production server's in-memory repository with PostgreSQL-backed
+  durable storage and a versioned, advisory-locked startup migration.
+- Made idempotent order creation transactional and order updates conditional on
+  the previously observed status to prevent lost concurrent transitions.
+- Added database-aware readiness checks, validated runtime configuration, and
+  structured startup logging.
+- Added bounded cursor pagination, a non-root hardened container, local
+  PostgreSQL Compose setup, CI checks, and architecture/deployment guidance.
+- Production deployment still requires an explicit authentication and
+  authorization policy; public exposure is not safe until one is provided.
+
