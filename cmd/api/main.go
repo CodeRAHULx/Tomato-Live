@@ -3,25 +3,56 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"github.com/CodeRAHULx/Tomato-Live/internal/config"
 	"github.com/CodeRAHULx/Tomato-Live/internal/httpapi"
+	"github.com/CodeRAHULx/Tomato-Live/internal/storage/postgres"
 )
 
 func main() {
-	addr := os.Getenv("TOMATO_ADDR")
-	if addr == "" {
-		addr = ":8080"
+	if err := run(); err != nil {
+		slog.Error("API stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+	cfg, err := config.Load()
+	if err != nil {
+		return err
 	}
 
+	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	startupContext, cancelStartup := context.WithTimeout(signals, 15*time.Second)
+	defer cancelStartup()
+
+	db, err := postgres.Open(startupContext, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			slog.Error("close database connection pool", "error", err)
+		}
+	}()
+	if err := postgres.Migrate(startupContext, db); err != nil {
+		return err
+	}
+
+	repository := postgres.NewRepository(db)
 	server := &http.Server{
-		Addr:              addr,
-		Handler:           httpapi.NewHandler(),
+		Addr:              cfg.Address,
+		Handler:           httpapi.NewHandlerWithReadiness(repository, db.PingContext),
+		MaxHeaderBytes:    1 << 20,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -30,27 +61,25 @@ func main() {
 
 	serverErrors := make(chan error, 1)
 	go func() {
-		log.Printf("Tomato API listening on %s", addr)
+		slog.Info("Tomato API listening", "address", cfg.Address)
 		serverErrors <- server.ListenAndServe()
 	}()
-
-	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	select {
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("HTTP server: %v", err)
+			return err
 		}
 	case <-signals.Done():
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
 		if err := server.Shutdown(shutdownContext); err != nil {
-			log.Printf("Graceful shutdown failed: %v", err)
 			if closeErr := server.Close(); closeErr != nil {
-				log.Printf("Force close failed: %v", closeErr)
+				return errors.Join(err, closeErr)
 			}
+			return err
 		}
 	}
+	return nil
 }
