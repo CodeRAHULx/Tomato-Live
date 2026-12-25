@@ -1,0 +1,6 @@
+.git
+.github
+.env
+coverage.out
+README.md
+WORK_LOG.md
