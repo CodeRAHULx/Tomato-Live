@@ -4,11 +4,23 @@ services:
     environment:
       POSTGRES_DB: tomato
       POSTGRES_USER: tomato
-      POSTGRES_PASSWORD: tomato-dev-only
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U tomato -d tomato"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -19,9 +31,21 @@ services:
     environment:
       TOMATO_ENV: development
       TOMATO_ADDR: ":8080"
-      DATABASE_URL: postgres://tomato:tomato-dev-only@db:5432/tomato?sslmode=disable
+      DATABASE_URL: postgres://tomato:${POSTGRES_PASSWORD}@db:5432/tomato?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      ENABLE_EVAL: ${ENABLE_EVAL:-false}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      RATE_LIMIT_AUTH_PER_MINUTE: ${RATE_LIMIT_AUTH_PER_MINUTE:-10}
+      RATE_LIMIT_SUPPORT_PER_MINUTE: ${RATE_LIMIT_SUPPORT_PER_MINUTE:-5}
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     ports:
       - "8080:8080"
@@ -36,3 +60,4 @@ services:
 
 volumes:
   postgres-data:
+  redis-data:

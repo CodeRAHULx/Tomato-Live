@@ -1,112 +1,172 @@
 # Tomato Live API
 
-A Go HTTP service for restaurant order management. PostgreSQL is the system of
-record; the API process is stateless and can be replicated behind a load
-balancer.
+A production Go HTTP backend for restaurant ordering, real-time rider location
+ingestion, asynchronous rider dispatch, signed payment webhooks, SSE live
+order tracking, and Gemini-grounded customer support.
 
-## Architecture
+See [ARCHITECTURE.md](file:///d:/Tomato-Live/ARCHITECTURE.md) for system diagrams,
+concurrency invariants, and failure-mode design, and open `/docs` (or
+[openapi.yaml](file:///d:/Tomato-Live/openapi.yaml)) for the full OpenAPI 3.1
+contract.
 
-### High-level design
+## Technology Stack
 
-```text
-Client -> TLS-terminating ingress/load balancer -> Tomato API -> PostgreSQL
-                                                /healthz   /readyz
-```
+- **Language & Runtime**: Go 1.24 (`net/http`, `log/slog`, `database/sql`)
+- **Primary Database**: PostgreSQL 16+ (`pgx/v5`, embedded advisory-locked SQL migrations)
+- **Geospatial / Online State**: Redis 7+ (`go-redis/v9` `GEOADD` / `GEORADIUS` / `GEOPOS` + sorted-set liveness)
+- **Auth & Security**: HS256 JWT (`golang-jwt/jwt/v5`), `bcrypt`, raw-body HMAC-SHA256 webhook verification (`hmac.Equal`)
+- **AI Support**: Google Gemini REST API (function calling with read-only server-bound tools + template fallback)
 
-- The API owns HTTP validation, order lifecycle rules, and JSON error responses.
-- PostgreSQL owns durable orders and idempotency records.
-- Database migrations are versioned, embedded in the binary, and serialized
-  with a PostgreSQL advisory lock at startup.
-- The API is stateless; multiple instances share order and idempotency state
-  through PostgreSQL.
+## Feature Implementation Status
 
-### Low-level design
-
-- `cmd/api` loads and validates environment configuration, opens the bounded
-  database pool, migrates the schema, and manages graceful HTTP shutdown.
-- `internal/httpapi` exposes health, readiness, and order endpoints; request
-  bodies are limited to 1 MiB and reject unknown fields and trailing JSON.
-- `internal/orders` defines the order model, lifecycle, validation, and
-  repository contract. Updates use an expected status to prevent concurrent
-  requests from overwriting a newer lifecycle transition.
-- `internal/storage/postgres` implements the repository. Creation and
-  idempotency-key recording run in one transaction.
-
-## API
-
-Order endpoints are available at both `/orders` and `/api/orders`.
-
-| Method | Path | Behavior |
+| Milestone | Scope | Status |
 | --- | --- | --- |
-| `GET` | `/healthz` | Liveness; does not depend on the database |
-| `GET` | `/readyz` | Readiness; returns `503` if PostgreSQL is unavailable |
-| `POST` | `/orders` | Create an order; requires `Idempotency-Key` and a customer |
-| `GET` | `/orders` | List orders, default 50 and maximum 100 per page |
-| `GET` | `/orders/{id}` | Get an order |
-| `PATCH` / `PUT` | `/orders/{id}` | Update customer and/or advance order status |
-| `DELETE` | `/orders/{id}` | Delete an order |
+| **M1** | Auth (`register`, `login`, HS256 JWT, RBAC, seeded admin, `POST /api/eval/actors`) | Implemented |
+| **M2** | Order lifecycle state machine (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` & cancellation), idempotency, payment gate | Implemented |
+| **M3** | Redis rider GPS ingestion (`POST /api/riders/{id}/location`), 60s online window, nearest lookup, cleanup worker | Implemented |
+| **M4** | Asynchronous queue + sweeper dispatch, nearest rider in radius, 30s offer TTL, capacity & single-rider DB invariants | Implemented |
+| **M5** | SSE live tracking (`GET /api/orders/{id}/track`), Haversine ETA at 20 km/h, 15s heartbeat, `delivery_lat`/`delivery_lng` | Implemented |
+| **M6** | Signed payment webhook (`POST /api/payments/webhook`), raw-body HMAC + 5m skew check, transactional idempotency | Implemented |
+| **M7** | AI support (`POST /api/support/ask`) via Gemini read-only tools + fallback, deterministic delay rules (`GET /api/admin/orders/delays`) | Implemented |
+| **Bonus** | Fixed-window rate limiting on auth (per IP) and `/api/support/ask` (per user) with `429` + `Retry-After` | Implemented |
+| **Docs** | Interactive OpenAPI UI at `GET /docs`, spec at `GET /openapi.yaml`, [ARCHITECTURE.md](file:///d:/Tomato-Live/ARCHITECTURE.md) | Implemented |
 
-List pages are ordered by ID. Pass `after_id` and optionally `limit` to fetch
-the next page. When another page exists, `X-Next-Cursor` contains the last ID in
-the current page.
+## API Endpoints & Documentation
 
-Statuses advance `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`.
-Cancellation is only permitted from `PLACED`. Invalid transitions return
-`409 Conflict`; an idempotency key reused with different create data also
-returns `409`.
+- **Interactive Docs**: `GET /docs` (Swagger UI) and `GET /openapi.yaml`
+- Order routes are served under both `/api/orders` and `/orders`.
 
-Example:
+| Method | Path | Auth / Role | Behavior |
+| --- | --- | --- | --- |
+| `GET` | `/healthz` | Public | Liveness probe |
+| `GET` | `/readyz` | Public | Readiness probe (checks PostgreSQL & Redis) |
+| `GET` | `/docs` | Public | Interactive OpenAPI documentation |
+| `GET` | `/openapi.yaml` | Public | OpenAPI 3.1 YAML specification |
+| `POST` | `/api/auth/register` | Public (IP rate-limited) | Register `customer`, `restaurant`, or `rider` |
+| `POST` | `/api/auth/login` | Public (IP rate-limited) | Verify credentials, issue 24h HS256 JWT |
+| `POST` | `/api/eval/actors` | `ENABLE_EVAL=true` | Create test actors + JWTs (returns `404` when disabled) |
+| `POST` | `/api/orders` | `customer` / `admin` JWT | Create order idempotently (`Idempotency-Key` required) |
+| `GET` | `/api/orders` | Authenticated | Cursor-paginated list scoped by caller ownership (`X-Next-Cursor`) |
+| `GET` | `/api/orders/{id}` | Owner / `admin` JWT | Get order (`id`, `status`, `total`, coordinates, timestamps) |
+| `POST` | `/api/orders/{id}/status` | Role & owner JWT | Transition status (`ACCEPTED` requires `paid_at`; `READY` enqueues async dispatch) |
+| `PATCH` / `PUT` | `/api/orders/{id}` | Role & owner JWT | Alias for status transition |
+| `DELETE` | `/api/orders/{id}` | `admin` JWT | Delete an order |
+| `POST` | `/api/orders/{id}/dispatch` | `restaurant` owner / `admin` | Manually trigger/retry dispatch |
+| `GET` | `/api/orders/{id}/dispatch` | Involved actor / `admin` | Inspect order dispatch offer history |
+| `GET` | `/api/orders/{id}/track` | Order `customer` JWT | Stream SSE (`status`, `location`, `eta`, 15s heartbeats) |
+| `POST` / `PUT` | `/api/restaurants/{id}/location` | `restaurant` owner / `admin` | Save restaurant pickup coordinates |
+| `POST` | `/api/riders/{id}/location` | `rider` owner JWT | Update rider GPS in Redis (60s online window) & notify SSE subscribers |
+| `GET` | `/api/riders/{id}/offers` | `rider` owner / `admin` | List offers as `{"offers":[{"offer_id":"...","order_id":"...",...}]}` |
+| `POST` | `/api/riders/{id}/offers/{offerId}/accept` | `rider` owner JWT | Atomically accept within 30s and within capacity |
+| `POST` | `/api/riders/{id}/offers/{offerId}/decline` | `rider` owner JWT | Decline and advance to next rider |
+| `POST` | `/api/dispatch/offers/{offerId}/accept` | `rider` JWT | Accept offer (rider derived from JWT) |
+| `POST` | `/api/dispatch/offers/{offerId}/decline` | `rider` JWT | Decline offer (rider derived from JWT) |
+| `POST` | `/api/payments/webhook` | `X-Signature` HMAC-SHA256 | Verify raw body & 5m window, record `payment_events` & set `paid_at` |
+| `POST` | `/api/support/ask` | `customer` owner (rate-limited) | Answer order questions via read-only tools + template fallback |
+| `GET` | `/api/admin/orders/delays` | `admin` JWT | List active orders with rule-based delay classifications |
+
+### Order Lifecycle & Cancellation Rules
+
+- Primary progression: `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`.
+- `PLACED -> ACCEPTED` is blocked (`409 payment_required`) until `paid_at` is set by a valid payment webhook.
+- Cancellation (`CANCELLED`) is allowed:
+  - from `PLACED` by the customer owner, restaurant owner, or admin;
+  - from `ACCEPTED` by the restaurant owner or admin;
+  - from `READY` by admin.
+  Cancelling cancels pending/accepted `dispatch_offers` and clears `rider_id`. Once `PICKED_UP` or terminal (`DELIVERED`/`CANCELLED`), cancellation and reopening are rejected.
+
+## Setup & Running Locally
+
+### Requirements
+- Go 1.24+
+- PostgreSQL 16+ and Redis 7+ (or Docker Compose)
+
+### Environment Configuration
+Copy [`.env.example`](file:///d:/Tomato-Live/.env.example) to `.env` and set required values (never commit `.env`):
+- `POSTGRES_PASSWORD`, `DATABASE_URL` (`sslmode=verify-full` required when `TOMATO_ENV=production`)
+- `REDIS_URL` (e.g. `redis://localhost:6379`)
+- `JWT_SECRET` (random secret >= 32 bytes)
+- `PAYMENT_WEBHOOK_SECRET` (required for `/api/payments/webhook` signature verification)
+- `GEMINI_API_KEY`, `GEMINI_MODEL` (optional; defaults to `gemini-2.5-flash`; falls back to factual template when unset or on API error)
+- Optional: `ADMIN_EMAIL` & `ADMIN_PASSWORD` (set together to seed admin on startup), `ENABLE_EVAL=false`, `DISPATCH_RADIUS_KM=5`, `DISPATCH_OFFER_TTL=30s`, `RATE_LIMIT_AUTH_PER_MINUTE=10`, `RATE_LIMIT_SUPPORT_PER_MINUTE=5`.
+
+### Database Migrations & Starting the Server + Background Workers
+Startup (`cmd/api/main.go`) runs versioned embedded migrations (`000001` through `000006`) automatically under a PostgreSQL advisory lock, then starts the HTTP server **and** the background workers (`riders.Store.StartCleanup` and `dispatch.Service.Start` async worker pool + 1s expiry/recovery sweeper) in one process:
 
 ```sh
-curl -i -X POST http://localhost:8080/orders \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: checkout-123" \
-  -d '{"customer":"Alex"}'
-```
-
-## Local development
-
-Requirements: Go 1.24+ and Docker Compose.
-
-```sh
+# Via Docker Compose (Postgres + Redis + API + workers)
 docker compose up --build
 curl http://localhost:8080/readyz
+
+# Or directly with Go
+go run ./cmd/api
 ```
 
-The Compose PostgreSQL password is for local development only. Do not reuse it
-outside a developer workstation. The database is persisted in the
-`postgres-data` volume.
-
-Run checks locally:
+### Evaluator Test Actors (`ENABLE_EVAL=true`)
+When `ENABLE_EVAL=true` is configured intentionally for evaluation, generate real persisted riders (with initial Redis GPS pings near `near`), restaurants (with pickup coordinates), and customers along with working JWTs:
 
 ```sh
-go test ./...
-go test -race ./...
+curl -s -X POST http://localhost:8080/api/eval/actors \
+  -H "Content-Type: application/json" \
+  -d '{"riders":10,"restaurants":2,"customers":5,"near":{"lat":26.8467,"lng":80.9462},"rider_capacity":2}'
+```
+When `ENABLE_EVAL=false` (the default), `POST /api/eval/actors` returns `404`.
+
+## Running Tests
+
+```sh
+# Unit & HTTP tests (uses in-memory repo & miniredis)
+go test -v -count=1 ./...
 go vet ./...
 go build ./...
+
+# Race detector (Linux/CI or CGO-enabled toolchain)
+go test -race ./...
 ```
 
-The PostgreSQL repository integration test is skipped unless
-`POSTGRES_TEST_URL` points to a dedicated test database. CI provisions an
-isolated PostgreSQL service and runs it with the rest of the suite.
+To run the full integration and PostgreSQL/Redis stress suites without skips, point `POSTGRES_TEST_URL` and `REDIS_TEST_URL` to disposable test instances:
 
-## Production deployment
+```sh
+POSTGRES_TEST_URL="postgres://tomato:test-password@localhost:5432/tomato_test?sslmode=disable" \
+REDIS_TEST_URL="redis://localhost:6379" \
+go test -v -count=1 ./...
+```
 
-Build the container with `docker build -t tomato-live .`. Provide
-`DATABASE_URL` from the deployment secret manager and optionally `TOMATO_ADDR`
-(default `:8080`). Production is the default environment and requires
-`sslmode=verify-full` in `DATABASE_URL`. Use a managed PostgreSQL service with
-TLS verification, backups, monitoring, and a dedicated application
-database/user. The database user needs permission to apply the versioned
-migrations at startup.
+## Assumptions & Documented Trade-offs
 
-Terminate external TLS at a trusted ingress, expose `/readyz` as the readiness
-probe and `/healthz` as the liveness probe, and set resource limits and
-replica counts for the runtime. Do not expose the service directly to the
-public internet until an authentication/authorization policy is provided by
-the application or a trusted gateway. No user identity or access-control
-requirements have been defined yet, so this service does not invent one.
+### M5 Tracking & Delivery Coordinates (Assumptions)
+- **Delivery coordinates (`delivery_lat`, `delivery_lng`)**: Optional paired fields accepted **only on order creation** (`POST /orders`, `POST /api/orders`), validated (`[-90,90]`, `[-180,180]`), immutable on `PATCH`/`PUT`, and hashed in `Idempotency-Key` checks.
+  - Before pickup (`PLACED`, `ACCEPTED`, `READY`) without delivery coordinates: `eta` returns **pickup ETA** (`eta_type: "pickup"`) from rider to restaurant at 20 km/h.
+  - After pickup (`PICKED_UP`) without delivery coordinates: `eta` is `null` (never invented).
+  - With delivery coordinates: `eta` (`eta_type: "delivery"`) uses rider -> restaurant -> customer before pickup, and rider -> customer after pickup.
+  - Missing rider, missing rider location, or terminal status: `eta` is `null`.
+- **Single-instance SSE hub**: `GET /api/orders/{id}/track` uses an in-process hub with buffered non-blocking channels (`16`) and 15s heartbeats; horizontal scaling across multiple API instances requires replacing the hub with Redis Pub/Sub.
 
-Idempotency records are retained indefinitely to avoid silently reusing a key
-and creating a duplicate order. Define a retention policy before enabling
-automated cleanup.
+### M7 Support Assistant & Delay Rules (Assumptions)
+- **Request body**: `POST /api/support/ask` accepts `{"order_id","question"}` (`question` trimmed, max 500 characters).
+- **Gemini grounding**: Tools `get_order_status` and `get_rider_eta` fix `order_id` and `customer_id` on the server. Response `status` always comes from the database. Missing key, timeout, or HTTP error falls back to a factual template.
+- **Delay rules & thresholds** (`GET /api/admin/orders/delays`):
+  - `payment_pending`: `PLACED`, unpaid, age >= 300s (5m)
+  - `restaurant_waiting`: `PLACED`, paid, time since `paid_at` >= 300s (5m)
+  - `preparing`: `ACCEPTED`, time since `updated_at` >= 1200s (20m)
+  - `no_rider_available`: `READY`, no `rider_id`, time since `updated_at` >= 180s (3m)
+  - `rider_en_route`: `READY` or `PICKED_UP` with `rider_id`, time since `updated_at` >= 1200s (20m)
+  - `none`: terminal (`DELIVERED`/`CANCELLED`) or within thresholds
+  - `unknown`: missing timestamps or unrecognized state
+
+### Rate Limiting (Bonus)
+- `POST /api/auth/login` and `POST /api/auth/register`: fixed-window per client IP (`RATE_LIMIT_AUTH_PER_MINUTE`, default `10`).
+- `POST /api/support/ask`: fixed-window per authenticated user (`RATE_LIMIT_SUPPORT_PER_MINUTE`, default `5`).
+- Exceeding limits returns `429 Too Many Requests`, `Retry-After`, and `{"error":{"code":"rate_limited","message":"..."}}`.
+- `/api/eval/actors`, rider pings, order creation, offers/accept, and `/api/payments/webhook` are excluded so load tests are never blocked.
+
+## Production Deployment Notes
+
+- Build container: `docker build -t tomato-live .`
+- Set `TOMATO_ENV=production` (default) and provide `DATABASE_URL` with `sslmode=verify-full`, `REDIS_URL`, `JWT_SECRET` (>= 32 bytes), and `PAYMENT_WEBHOOK_SECRET` via secret manager.
+- Configure `/healthz` as liveness probe and `/readyz` as readiness probe.
+- Run a single API instance while using the in-process SSE hub/rate-limiter, or replace those two in-memory components with Redis Pub/Sub and Redis INCR before horizontally scaling replicas.
+
+## AI Usage Log
+
+- AI coding assistants were used during implementation and auditing for Go code scaffolding, SQL migration design, concurrency/security edge-case analysis, stress/integration test generation, and OpenAPI/architecture documentation. All generated code and invariants were verified directly via compiler checks (`go vet`, `go build`) and automated tests against live PostgreSQL 16 and Redis 7 containers.

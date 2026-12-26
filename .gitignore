@@ -1,5 +1,8 @@
 /bin/
 /.env
+/.env.*
+!/.env.example
 *.exe
 *.test
 coverage.out
+/.go-cache/
