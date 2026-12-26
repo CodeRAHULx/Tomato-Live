@@ -45,6 +45,11 @@ func Open(redisURL string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	if options.PoolSize == 0 || options.PoolSize > 10 {
+		options.PoolSize = 10
+	}
+	options.MinIdleConns = 1
+	options.ConnMaxIdleTime = 2 * time.Minute
 	client := redis.NewClient(options)
 	var errPing error
 	for attempt := 0; attempt < 5; attempt++ {
