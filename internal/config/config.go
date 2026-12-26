@@ -3,21 +3,39 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	DefaultDispatchRadiusKm     = 5.0
+	DefaultDispatchOfferTTL     = 30 * time.Second
+	DefaultGeminiModel          = "gemini-2.5-flash"
+	DefaultAuthRateLimitPerMin  = 10
+	DefaultSupportRateLimitPerM = 5
 )
 
 type Config struct {
-	Address       string
-	DatabaseURL   string
-	Environment   string
-	JWTSecret     string
-	EnableEval    bool
-	AdminEmail    string
-	AdminPassword string
+	Address               string
+	DatabaseURL           string
+	Environment           string
+	JWTSecret             string
+	EnableEval            bool
+	AdminEmail            string
+	AdminPassword         string
+	RedisURL              string
+	DispatchRadiusKm      float64
+	DispatchOfferTTL      time.Duration
+	PaymentWebhookSecret  string
+	GeminiAPIKey          string
+	GeminiModel           string
+	AuthRateLimitPerMin   int
+	SupportRateLimitPerMn int
 }
 
 func Load() (Config, error) {
@@ -74,14 +92,74 @@ func Load() (Config, error) {
 		return Config{}, errors.New("ADMIN_EMAIL and ADMIN_PASSWORD must be set together")
 	}
 
+	redisURL := strings.TrimSpace(os.Getenv("REDIS_URL"))
+	if redisURL == "" {
+		return Config{}, errors.New("REDIS_URL is required")
+	}
+	redisParsedURL, err := url.Parse(redisURL)
+	if err != nil || (redisParsedURL.Scheme != "redis" && redisParsedURL.Scheme != "rediss") || redisParsedURL.Hostname() == "" {
+		return Config{}, errors.New("REDIS_URL must be a valid redis:// or rediss:// URL")
+	}
+
+	dispatchRadiusKm := DefaultDispatchRadiusKm
+	if value := strings.TrimSpace(os.Getenv("DISPATCH_RADIUS_KM")); value != "" {
+		parsedRadius, parseErr := strconv.ParseFloat(value, 64)
+		if parseErr != nil || math.IsNaN(parsedRadius) || math.IsInf(parsedRadius, 0) || parsedRadius <= 0 {
+			return Config{}, errors.New("DISPATCH_RADIUS_KM must be a positive number")
+		}
+		dispatchRadiusKm = parsedRadius
+	}
+
+	dispatchOfferTTL := DefaultDispatchOfferTTL
+	if value := strings.TrimSpace(os.Getenv("DISPATCH_OFFER_TTL")); value != "" {
+		parsedTTL, parseErr := time.ParseDuration(value)
+		if parseErr != nil || parsedTTL <= 0 {
+			return Config{}, errors.New("DISPATCH_OFFER_TTL must be a positive duration")
+		}
+		dispatchOfferTTL = parsedTTL
+	}
+
+	paymentWebhookSecret := os.Getenv("PAYMENT_WEBHOOK_SECRET")
+	geminiAPIKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+	geminiModel := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
+	if geminiModel == "" {
+		geminiModel = DefaultGeminiModel
+	}
+
+	authRateLimit := DefaultAuthRateLimitPerMin
+	if value := strings.TrimSpace(os.Getenv("RATE_LIMIT_AUTH_PER_MINUTE")); value != "" {
+		parsed, parseErr := strconv.Atoi(value)
+		if parseErr != nil || parsed < 1 {
+			return Config{}, errors.New("RATE_LIMIT_AUTH_PER_MINUTE must be a positive integer")
+		}
+		authRateLimit = parsed
+	}
+
+	supportRateLimit := DefaultSupportRateLimitPerM
+	if value := strings.TrimSpace(os.Getenv("RATE_LIMIT_SUPPORT_PER_MINUTE")); value != "" {
+		parsed, parseErr := strconv.Atoi(value)
+		if parseErr != nil || parsed < 1 {
+			return Config{}, errors.New("RATE_LIMIT_SUPPORT_PER_MINUTE must be a positive integer")
+		}
+		supportRateLimit = parsed
+	}
+
 	return Config{
-		Address:       address,
-		DatabaseURL:   databaseURL,
-		Environment:   environment,
-		JWTSecret:     jwtSecret,
-		EnableEval:    enableEval,
-		AdminEmail:    adminEmail,
-		AdminPassword: adminPassword,
+		Address:               address,
+		DatabaseURL:           databaseURL,
+		Environment:           environment,
+		JWTSecret:             jwtSecret,
+		EnableEval:            enableEval,
+		AdminEmail:            adminEmail,
+		AdminPassword:         adminPassword,
+		RedisURL:              redisURL,
+		DispatchRadiusKm:      dispatchRadiusKm,
+		DispatchOfferTTL:      dispatchOfferTTL,
+		PaymentWebhookSecret:  paymentWebhookSecret,
+		GeminiAPIKey:          geminiAPIKey,
+		GeminiModel:           geminiModel,
+		AuthRateLimitPerMin:   authRateLimit,
+		SupportRateLimitPerMn: supportRateLimit,
 	}, nil
 }
 

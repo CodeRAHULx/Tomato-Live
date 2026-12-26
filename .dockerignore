@@ -1,6 +1,11 @@
 .git
 .github
 .env
+.go-cache
+.kilo
+*.exe
+*.test
 coverage.out
 README.md
+ARCHITECTURE.md
 WORK_LOG.md

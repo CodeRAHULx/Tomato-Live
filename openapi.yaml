@@ -1,0 +1,840 @@
+openapi: 3.1.0
+info:
+  title: Tomato Live API
+  version: 1.0.0
+  description: >
+    Production restaurant order management, real-time rider location ingestion,
+    asynchronous dispatch engine, signed payment webhooks, SSE order tracking,
+    and Gemini-backed customer support.
+servers:
+  - url: /
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+    Order:
+      type: object
+      required: [id, status, total]
+      properties:
+        id:
+          type: string
+        customer:
+          type: string
+        customer_name:
+          type: string
+        status:
+          type: string
+          enum: [PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED]
+        customer_id:
+          type: integer
+        restaurant_id:
+          type: integer
+        rider_id:
+          type: integer
+        pickup_lat:
+          type: number
+          minimum: -90
+          maximum: 90
+        pickup_lng:
+          type: number
+          minimum: -180
+          maximum: 180
+        delivery_lat:
+          type: number
+          minimum: -90
+          maximum: 90
+          description: Assumption — optional delivery latitude (creation only, paired with delivery_lng).
+        delivery_lng:
+          type: number
+          minimum: -180
+          maximum: 180
+          description: Assumption — optional delivery longitude (creation only, paired with delivery_lat).
+        total:
+          type: integer
+          minimum: 0
+          description: Order total in paise.
+        paid_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    DispatchOffer:
+      type: object
+      required: [offer_id, order_id, id, round, rider_id, status, distance_km, offered_at, expires_at]
+      properties:
+        offer_id:
+          type: string
+        order_id:
+          type: string
+        id:
+          type: integer
+        round:
+          type: integer
+        rider_id:
+          type: integer
+        status:
+          type: string
+          enum: [PENDING, ACCEPTED, DECLINED, EXPIRED, CANCELLED]
+        distance_km:
+          type: number
+        offered_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        responded_at:
+          type: string
+          format: date-time
+paths:
+  /healthz:
+    get:
+      summary: Liveness probe
+      responses:
+        "200":
+          description: Service process is alive
+  /readyz:
+    get:
+      summary: Readiness probe
+      description: Checks PostgreSQL and Redis connectivity.
+      responses:
+        "200":
+          description: Dependencies are ready
+        "503":
+          description: Database or Redis unavailable
+  /docs:
+    get:
+      summary: Interactive API documentation (Swagger UI)
+      responses:
+        "200":
+          description: HTML documentation page
+          content:
+            text/html: {}
+  /openapi.yaml:
+    get:
+      summary: OpenAPI 3.1 specification (YAML)
+      responses:
+        "200":
+          description: OpenAPI YAML document
+          content:
+            application/yaml: {}
+  /api/auth/register:
+    post:
+      summary: Register a customer, restaurant, or rider
+      description: Public registration rejects admin role (403). Rate-limited per IP (429 with Retry-After).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, role]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 72
+                role:
+                  type: string
+                  enum: [customer, restaurant, rider]
+      responses:
+        "201":
+          description: Registered user
+        "400":
+          description: Validation error
+        "403":
+          description: Admin registration forbidden
+        "409":
+          description: Duplicate email
+        "429":
+          description: Rate limit exceeded (includes Retry-After header)
+  /api/auth/login:
+    post:
+      summary: Authenticate user and issue 24-hour HS256 JWT
+      description: Rate-limited per IP (429 with Retry-After).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+      responses:
+        "200":
+          description: Bearer JWT token
+        "401":
+          description: Invalid credentials
+        "429":
+          description: Rate limit exceeded (includes Retry-After header)
+  /api/eval/actors:
+    post:
+      summary: Create synthetic test actors (enabled only when ENABLE_EVAL=true)
+      description: Evaluator test hook. Returns 404 when ENABLE_EVAL=false. Not rate-limited.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [riders, restaurants, customers, near, rider_capacity]
+              properties:
+                riders:
+                  type: integer
+                  minimum: 0
+                restaurants:
+                  type: integer
+                  minimum: 0
+                customers:
+                  type: integer
+                  minimum: 0
+                rider_capacity:
+                  type: integer
+                  minimum: 1
+                near:
+                  type: object
+                  required: [lat, lng]
+                  properties:
+                    lat:
+                      type: number
+                    lng:
+                      type: number
+      responses:
+        "200":
+          description: Created actors with IDs and JWT tokens
+        "400":
+          description: Validation error
+        "404":
+          description: Disabled when ENABLE_EVAL is false
+  /api/orders:
+    post:
+      summary: Create an order idempotently
+      security:
+        - bearerAuth: []
+      description: >
+        Requires customer (or admin) JWT and Idempotency-Key header.
+        Optional delivery_lat and delivery_lng are an assumption for M5 ETA calculation;
+        both must be provided together on creation only and are included in the idempotency body hash.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customer]
+              properties:
+                customer:
+                  type: string
+                customer_name:
+                  type: string
+                restaurant_id:
+                  type: integer
+                pickup_lat:
+                  type: number
+                  minimum: -90
+                  maximum: 90
+                pickup_lng:
+                  type: number
+                  minimum: -180
+                  maximum: 180
+                delivery_lat:
+                  type: number
+                  minimum: -90
+                  maximum: 90
+                delivery_lng:
+                  type: number
+                  minimum: -180
+                  maximum: 180
+                total:
+                  type: integer
+                  minimum: 0
+      responses:
+        "201":
+          description: Created or replayed order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "400":
+          description: Validation error or missing Idempotency-Key
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden role
+        "409":
+          description: Idempotency key reused with different payload
+    get:
+      summary: List orders visible to the authenticated user (cursor paginated)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: after_id
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Page of orders (sets X-Next-Cursor header when more rows exist)
+        "401":
+          description: Unauthorized
+  /api/orders/{id}:
+    get:
+      summary: Get an order by ID
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Order details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "401":
+          description: Unauthorized
+        "403":
+          description: Caller does not own this order
+        "404":
+          description: Order not found
+    patch:
+      summary: Advance order status (legacy alias for POST /api/orders/{id}/status)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED]
+      responses:
+        "200":
+          description: Updated order
+        "401":
+          description: Unauthorized
+        "403":
+          description: Role/ownership not permitted for this transition
+        "404":
+          description: Order not found
+        "409":
+          description: Invalid transition, payment required, or concurrent conflict
+    put:
+      summary: Advance order status (alias for POST /api/orders/{id}/status)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated order
+    delete:
+      summary: Delete an order (admin only when authenticated)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Order deleted
+        "403":
+          description: Admin required
+        "404":
+          description: Order not found
+  /api/orders/{id}/status:
+    post:
+      summary: Transition order status with role/ownership checks and payment gate
+      security:
+        - bearerAuth: []
+      description: >
+        Transitions PLACED -> ACCEPTED (restaurant owner, requires paid_at) -> READY
+        (restaurant owner, asynchronously enqueues dispatch) -> PICKED_UP -> DELIVERED
+        (assigned rider). Cancellation is permitted from PLACED (customer owner),
+        PLACED/ACCEPTED (restaurant owner), or PLACED/ACCEPTED/READY (admin).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED]
+      responses:
+        "200":
+          description: Updated order
+        "400":
+          description: Invalid request or unknown status
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden role or non-owner
+        "404":
+          description: Order not found
+        "409":
+          description: Invalid transition, unpaid order, or concurrent conflict
+  /api/orders/{id}/dispatch:
+    post:
+      summary: Manually trigger or retry dispatch for a READY order
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                radius_km:
+                  type: number
+                  exclusiveMinimum: 0
+                reset_round:
+                  type: boolean
+      responses:
+        "200":
+          description: Created or active pending dispatch offer
+        "400":
+          description: Missing pickup coordinates or invalid radius
+        "403":
+          description: Restaurant owner or admin required
+        "409":
+          description: Order not READY, already assigned, or no riders in radius
+    get:
+      summary: Inspect dispatch offers for an order
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Order and dispatch offer history
+        "403":
+          description: Forbidden
+        "404":
+          description: Order not found
+  /api/orders/{id}/track:
+    get:
+      summary: Stream real-time order tracking over SSE
+      security:
+        - bearerAuth: []
+      description: >
+        Requires customer JWT matching the order's customer_id. Emits initial snapshot,
+        status events on committed changes, location events on assigned rider pings,
+        and 15s heartbeats. Uses an in-process hub (single API instance). Supports
+        Last-Event-ID on reconnect by emitting a fresh state snapshot.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: text/event-stream of status and location events
+          content:
+            text/event-stream:
+              schema:
+                type: object
+                properties:
+                  order_id:
+                    type: string
+                  status:
+                    type: string
+                  rider_id:
+                    type: integer
+                    nullable: true
+                  location:
+                    type: object
+                    nullable: true
+                    properties:
+                      lat:
+                        type: number
+                      lng:
+                        type: number
+                  eta:
+                    type: integer
+                    nullable: true
+                    description: Straight-line ETA in seconds at 20 km/h, or null when unavailable/terminal.
+                  eta_type:
+                    type: string
+                    enum: [delivery, pickup]
+                    nullable: true
+        "401":
+          description: Missing or invalid JWT
+        "403":
+          description: Caller is not the order's customer
+        "404":
+          description: Order not found
+  /api/restaurants/{id}/location:
+    post:
+      summary: Set restaurant pickup coordinates
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lat, lng]
+              properties:
+                lat:
+                  type: number
+                  minimum: -90
+                  maximum: 90
+                lng:
+                  type: number
+                  minimum: -180
+                  maximum: 180
+      responses:
+        "200":
+          description: Location saved
+        "403":
+          description: Restaurant owner or admin required
+    put:
+      summary: Update restaurant pickup coordinates
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Location saved
+  /api/riders/{id}/location:
+    post:
+      summary: Update rider GPS coordinates in Redis (online window 60s)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lat, lng]
+              properties:
+                lat:
+                  type: number
+                  minimum: -90
+                  maximum: 90
+                lng:
+                  type: number
+                  minimum: -180
+                  maximum: 180
+      responses:
+        "200":
+          description: Rider marked online and tracking subscribers notified
+        "400":
+          description: Invalid coordinates
+        "401":
+          description: Unauthorized
+        "403":
+          description: Rider ownership required
+  /api/riders/{id}/offers:
+    get:
+      summary: List dispatch offers for an authenticated rider
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [PENDING, ACCEPTED, DECLINED, EXPIRED, CANCELLED, ALL]
+      responses:
+        "200":
+          description: Envelope containing rider offers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offers]
+                properties:
+                  offers:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DispatchOffer"
+        "403":
+          description: Forbidden
+  /api/riders/{id}/offers/{offerId}/accept:
+    post:
+      summary: Accept a pending dispatch offer within 30s
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: offerId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Order assigned atomically
+        "403":
+          description: Offer belongs to another rider
+        "404":
+          description: Offer not found
+        "409":
+          description: Offer expired, not pending, order assigned, or capacity exceeded
+  /api/riders/{id}/offers/{offerId}/decline:
+    post:
+      summary: Decline a pending dispatch offer and advance to next eligible rider
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: offerId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Offer declined (may include next_offer)
+        "403":
+          description: Offer belongs to another rider
+        "409":
+          description: Offer expired or not pending
+  /api/dispatch/offers/{offerId}/accept:
+    post:
+      summary: Accept a pending dispatch offer (rider identified by JWT)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: offerId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Order assigned atomically
+        "409":
+          description: Offer expired or capacity exceeded
+  /api/dispatch/offers/{offerId}/decline:
+    post:
+      summary: Decline a pending dispatch offer (rider identified by JWT)
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: offerId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Offer declined
+  /api/payments/webhook:
+    post:
+      summary: Process signed payment webhook idempotently
+      description: >
+        No JWT required. Verifies X-Signature (t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>)
+        on raw bytes within +/- 5 minutes using constant-time hmac.Equal, records event idempotently,
+        and sets paid_at when total matches and order is not CANCELLED.
+      parameters:
+        - name: X-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, type, data]
+              properties:
+                id:
+                  type: string
+                type:
+                  type: string
+                  enum: [payment.succeeded]
+                data:
+                  type: object
+                  required: [order_id, amount]
+                  properties:
+                    order_id:
+                      type: string
+                    amount:
+                      type: integer
+                      minimum: 0
+      responses:
+        "200":
+          description: Processed or replayed idempotently
+        "400":
+          description: Wrong amount or invalid payload
+        "401":
+          description: Missing, malformed, wrong, or expired signature
+        "404":
+          description: Order not found
+  /api/support/ask:
+    post:
+      summary: Ask support about an order
+      security:
+        - bearerAuth: []
+      description: >
+        Requires customer JWT for the order's owner. Uses Gemini read-only tools
+        (get_order_status, get_rider_eta) with server-fixed order/user IDs and
+        factual template fallback. Rate-limited per user (429 with Retry-After).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [order_id, question]
+              properties:
+                order_id:
+                  type: string
+                  description: Assumption — order identifier owned by the authenticated customer.
+                question:
+                  type: string
+                  maxLength: 500
+                  description: Assumption — customer question (1..500 characters).
+      responses:
+        "200":
+          description: Support answer with authoritative DB status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [answer, status]
+                properties:
+                  answer:
+                    type: string
+                  status:
+                    type: string
+        "400":
+          description: Validation error
+        "403":
+          description: Order belongs to another customer
+        "404":
+          description: Order not found
+        "429":
+          description: Rate limit exceeded (includes Retry-After header)
+  /api/admin/orders/delays:
+    get:
+      summary: List active orders with rule-based delay reasons
+      security:
+        - bearerAuth: []
+      description: >
+        Requires admin JWT. Delay reasons (payment_pending, restaurant_waiting,
+        preparing, no_rider_available, rider_en_route, none, unknown) are
+        computed by deterministic server rules.
+      responses:
+        "200":
+          description: Active order delay classifications and configured thresholds
+        "403":
+          description: Admin role required
