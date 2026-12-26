@@ -103,6 +103,65 @@ func (service *Service) RegisterRider(ctx context.Context, email string, passwor
 	return user, nil
 }
 
+// HashPassword validates and hashes a password using the service's standard bcrypt cost.
+func (service *Service) HashPassword(password string) (string, error) {
+	if err := ValidatePassword(password); err != nil {
+		return "", err
+	}
+	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", fmt.Errorf("hash password: %w", err)
+	}
+	return string(passwordHash), nil
+}
+
+// RegisterWithHash creates a non-admin user from a precomputed password hash and returns a signed JWT.
+func (service *Service) RegisterWithHash(ctx context.Context, email, passwordHash, role string) (User, string, error) {
+	if err := ValidateEmail(email); err != nil {
+		return User{}, "", err
+	}
+	if err := ValidateRole(role); err != nil {
+		return User{}, "", err
+	}
+	if Role(role) == RoleAdmin {
+		return User{}, "", ErrAdminRegistration
+	}
+	if strings.TrimSpace(passwordHash) == "" {
+		return User{}, "", errors.New("password hash is required")
+	}
+	user, err := service.repository.CreateUser(ctx, strings.ToLower(email), passwordHash, Role(role))
+	if err != nil {
+		return User{}, "", err
+	}
+	token, err := service.issueToken(user)
+	if err != nil {
+		return User{}, "", err
+	}
+	return user, token, nil
+}
+
+// RegisterRiderWithHash creates a rider from a precomputed password hash and returns a signed JWT.
+func (service *Service) RegisterRiderWithHash(ctx context.Context, email, passwordHash string, capacity int) (User, string, error) {
+	if err := ValidateEmail(email); err != nil {
+		return User{}, "", err
+	}
+	if capacity < 1 {
+		return User{}, "", errors.New("rider capacity must be positive")
+	}
+	if strings.TrimSpace(passwordHash) == "" {
+		return User{}, "", errors.New("password hash is required")
+	}
+	user, err := service.repository.CreateRider(ctx, strings.ToLower(email), passwordHash, capacity)
+	if err != nil {
+		return User{}, "", err
+	}
+	token, err := service.issueToken(user)
+	if err != nil {
+		return User{}, "", err
+	}
+	return user, token, nil
+}
+
 func (service *Service) Login(ctx context.Context, email string, password string) (string, error) {
 	if ValidateEmail(email) != nil || ValidatePassword(password) != nil {
 		return "", ErrInvalidCredentials
@@ -118,6 +177,10 @@ func (service *Service) Login(ctx context.Context, email string, password string
 		return "", ErrInvalidCredentials
 	}
 
+	return service.issueToken(user)
+}
+
+func (service *Service) issueToken(user User) (string, error) {
 	now := time.Now().UTC()
 	claims := Claims{
 		Role: user.Role,

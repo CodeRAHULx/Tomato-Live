@@ -671,6 +671,17 @@ func createEvalActors(service *auth.Service, locationStore *riders.Store, dispat
 			return
 		}
 
+		evalPassword, err := randomEvalPassword()
+		if err != nil {
+			writeEvalInternalError(w, r, "generate eval password", err)
+			return
+		}
+		passwordHash, err := service.HashPassword(evalPassword)
+		if err != nil {
+			writeEvalInternalError(w, r, "hash eval password", err)
+			return
+		}
+
 		response := evalActorsResponse{
 			Riders:      make([]evalRiderResponse, 0, request.Riders),
 			Restaurants: make([]evalRestaurantResponse, 0, request.Restaurants),
@@ -678,19 +689,14 @@ func createEvalActors(service *auth.Service, locationStore *riders.Store, dispat
 		}
 
 		for index := 0; index < request.Riders; index++ {
-			email, password, err := randomEvalCredentials("rider", index)
+			email, err := randomEvalEmail("rider")
 			if err != nil {
 				writeEvalInternalError(w, r, "create eval riders", err)
 				return
 			}
-			user, err := service.RegisterRider(r.Context(), email, password, request.RiderCapacity)
+			user, token, err := service.RegisterRiderWithHash(r.Context(), email, passwordHash, request.RiderCapacity)
 			if err != nil {
 				writeEvalInternalError(w, r, "create eval rider", err)
-				return
-			}
-			token, err := service.Login(r.Context(), email, password)
-			if err != nil {
-				writeEvalInternalError(w, r, "login eval rider", err)
 				return
 			}
 			if locationStore != nil {
@@ -713,19 +719,14 @@ func createEvalActors(service *auth.Service, locationStore *riders.Store, dispat
 		}
 
 		for index := 0; index < request.Restaurants; index++ {
-			email, password, err := randomEvalCredentials("restaurant", index)
+			email, err := randomEvalEmail("restaurant")
 			if err != nil {
 				writeEvalInternalError(w, r, "create eval restaurants", err)
 				return
 			}
-			user, err := service.Register(r.Context(), email, password, string(auth.RoleRestaurant))
+			user, token, err := service.RegisterWithHash(r.Context(), email, passwordHash, string(auth.RoleRestaurant))
 			if err != nil {
 				writeEvalInternalError(w, r, "create eval restaurant", err)
-				return
-			}
-			token, err := service.Login(r.Context(), email, password)
-			if err != nil {
-				writeEvalInternalError(w, r, "login eval restaurant", err)
 				return
 			}
 			if dispatcher != nil {
@@ -743,19 +744,14 @@ func createEvalActors(service *auth.Service, locationStore *riders.Store, dispat
 		}
 
 		for index := 0; index < request.Customers; index++ {
-			email, password, err := randomEvalCredentials("customer", index)
+			email, err := randomEvalEmail("customer")
 			if err != nil {
 				writeEvalInternalError(w, r, "create eval customers", err)
 				return
 			}
-			user, err := service.Register(r.Context(), email, password, string(auth.RoleCustomer))
+			user, token, err := service.RegisterWithHash(r.Context(), email, passwordHash, string(auth.RoleCustomer))
 			if err != nil {
 				writeEvalInternalError(w, r, "create eval customer", err)
-				return
-			}
-			token, err := service.Login(r.Context(), email, password)
-			if err != nil {
-				writeEvalInternalError(w, r, "login eval customer", err)
 				return
 			}
 			response.Customers = append(response.Customers, evalCustomerResponse{
@@ -767,15 +763,20 @@ func createEvalActors(service *auth.Service, locationStore *riders.Store, dispat
 	}
 }
 
-func randomEvalCredentials(role string, index int) (email string, password string, err error) {
+func randomEvalEmail(role string) (string, error) {
 	randomBytes := make([]byte, 16)
 	if _, err := rand.Read(randomBytes); err != nil {
-		return "", "", err
+		return "", err
 	}
-	randomID := hex.EncodeToString(randomBytes)
-	email = "eval-" + role + "-" + randomID + "@example.test"
-	password = hex.EncodeToString(randomBytes) + "Eval"
-	return email, password, nil
+	return "eval-" + role + "-" + hex.EncodeToString(randomBytes) + "@example.test", nil
+}
+
+func randomEvalPassword() (string, error) {
+	randomBytes := make([]byte, 16)
+	if _, err := rand.Read(randomBytes); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(randomBytes) + "Eval", nil
 }
 
 func randomEvalOffsets() (latOffset float64, lngOffset float64, err error) {
