@@ -11,9 +11,13 @@ import (
 )
 
 type Config struct {
-	Address     string
-	DatabaseURL string
-	Environment string
+	Address       string
+	DatabaseURL   string
+	Environment   string
+	JWTSecret     string
+	EnableEval    bool
+	AdminEmail    string
+	AdminPassword string
 }
 
 func Load() (Config, error) {
@@ -48,7 +52,37 @@ func Load() (Config, error) {
 		}
 	}
 
-	return Config{Address: address, DatabaseURL: databaseURL, Environment: environment}, nil
+	jwtSecret := os.Getenv("JWT_SECRET")
+	if strings.TrimSpace(jwtSecret) == "" {
+		return Config{}, errors.New("JWT_SECRET is required")
+	}
+	if len(jwtSecret) < 32 {
+		return Config{}, errors.New("JWT_SECRET must be at least 32 bytes")
+	}
+
+	enableEval := false
+	if value := strings.TrimSpace(os.Getenv("ENABLE_EVAL")); value != "" {
+		enableEval, err = strconv.ParseBool(value)
+		if err != nil {
+			return Config{}, errors.New("ENABLE_EVAL must be true or false")
+		}
+	}
+
+	adminEmail := strings.TrimSpace(os.Getenv("ADMIN_EMAIL"))
+	adminPassword := os.Getenv("ADMIN_PASSWORD")
+	if (adminEmail == "") != (adminPassword == "") {
+		return Config{}, errors.New("ADMIN_EMAIL and ADMIN_PASSWORD must be set together")
+	}
+
+	return Config{
+		Address:       address,
+		DatabaseURL:   databaseURL,
+		Environment:   environment,
+		JWTSecret:     jwtSecret,
+		EnableEval:    enableEval,
+		AdminEmail:    adminEmail,
+		AdminPassword: adminPassword,
+	}, nil
 }
 
 func validateAddress(address string) error {

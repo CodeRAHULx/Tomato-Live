@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CodeRAHULx/Tomato-Live/internal/auth"
 	"github.com/CodeRAHULx/Tomato-Live/internal/orders"
 )
 
@@ -24,16 +27,136 @@ func NewHandler(repository orders.Repository) http.Handler {
 }
 
 func NewHandlerWithReadiness(repository orders.Repository, readinessCheck func(context.Context) error) http.Handler {
+	return newHandler(repository, nil, false, readinessCheck)
+}
+
+func NewHandlerWithAuth(repository orders.Repository, authService *auth.Service, readinessCheck func(context.Context) error) http.Handler {
+	if authService == nil {
+		panic("auth service is required")
+	}
+	return newHandler(repository, authService, false, readinessCheck)
+}
+
+func NewHandlerWithEval(repository orders.Repository, authService *auth.Service, enableEval bool, readinessCheck func(context.Context) error) http.Handler {
+	if authService == nil {
+		panic("auth service is required")
+	}
+	return newHandler(repository, authService, enableEval, readinessCheck)
+}
+
+func newHandler(repository orders.Repository, authService *auth.Service, enableEval bool, readinessCheck func(context.Context) error) http.Handler {
 	if repository == nil {
 		panic("orders repository is required")
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health)
+	mux.HandleFunc("/healthz", methodNotAllowed)
 	mux.HandleFunc("GET /readyz", ready(readinessCheck))
-	registerOrderRoutes(mux, "/orders", repository)
-	registerOrderRoutes(mux, "/api/orders", repository)
+	mux.HandleFunc("/readyz", methodNotAllowed)
+	if authService != nil {
+		registerAuthRoutes(mux, authService)
+	}
+	if enableEval {
+		mux.HandleFunc("POST /api/eval/actors", createEvalActors(authService))
+		mux.HandleFunc("/api/eval/actors", methodNotAllowed)
+	}
+	registerOrderRoutes(mux, "/orders", repository, authService)
+	registerOrderRoutes(mux, "/api/orders", repository, authService)
 	mux.HandleFunc("/", notFound)
 	return requestLogging(mux)
+}
+
+func registerAuthRoutes(mux *http.ServeMux, service *auth.Service) {
+	mux.HandleFunc("POST /api/auth/register", registerUser(service))
+	mux.HandleFunc("/api/auth/register", methodNotAllowed)
+	mux.HandleFunc("POST /api/auth/login", loginUser(service))
+	mux.HandleFunc("/api/auth/login", methodNotAllowed)
+}
+
+type principalContextKey struct{}
+
+type Principal struct {
+	UserID int64
+	Role   auth.Role
+}
+
+func PrincipalFromContext(ctx context.Context) (Principal, bool) {
+	principal, ok := ctx.Value(principalContextKey{}).(Principal)
+	return principal, ok
+}
+
+func RequireAuth(service *auth.Service) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authorization := strings.TrimSpace(r.Header.Get("Authorization"))
+			const bearerPrefix = "Bearer "
+			if !strings.HasPrefix(authorization, bearerPrefix) {
+				writeError(w, http.StatusUnauthorized, "invalid_token", "missing or invalid bearer token")
+				return
+			}
+			tokenString := strings.TrimSpace(strings.TrimPrefix(authorization, bearerPrefix))
+			if tokenString == "" {
+				writeError(w, http.StatusUnauthorized, "invalid_token", "missing or invalid bearer token")
+				return
+			}
+			claims, err := service.ParseToken(tokenString)
+			if err != nil {
+				writeError(w, http.StatusUnauthorized, "invalid_token", "missing or invalid bearer token")
+				return
+			}
+			userID, err := strconv.ParseInt(claims.Subject, 10, 64)
+			if err != nil || userID < 1 {
+				writeError(w, http.StatusUnauthorized, "invalid_token", "missing or invalid bearer token")
+				return
+			}
+			ctx := context.WithValue(r.Context(), principalContextKey{}, Principal{
+				UserID: userID,
+				Role:   claims.Role,
+			})
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+func RequireRole(roles ...auth.Role) func(http.Handler) http.Handler {
+	allowed := make(map[auth.Role]struct{}, len(roles))
+	for _, role := range roles {
+		allowed[role] = struct{}{}
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			principal, ok := PrincipalFromContext(r.Context())
+			if !ok {
+				writeError(w, http.StatusForbidden, "forbidden", "not allowed")
+				return
+			}
+			if _, ok := allowed[principal.Role]; !ok {
+				writeError(w, http.StatusForbidden, "forbidden", "not allowed")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func OwnsRider(r *http.Request, riderID string) bool {
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok || principal.Role != auth.RoleRider {
+		return false
+	}
+	riderUserID, err := strconv.ParseInt(riderID, 10, 64)
+	return err == nil && riderUserID == principal.UserID
+}
+
+func protectedHandler(authService *auth.Service, next http.Handler) http.Handler {
+	if authService == nil {
+		return next
+	}
+	return RequireAuth(authService)(next)
+}
+
+func protectedMethodHandler(authService *auth.Service) http.Handler {
+	return http.HandlerFunc(methodNotAllowed)
 }
 
 func requestLogging(next http.Handler) http.Handler {
@@ -99,13 +222,15 @@ func ready(check func(context.Context) error) http.HandlerFunc {
 	}
 }
 
-func registerOrderRoutes(mux *http.ServeMux, path string, repository orders.Repository) {
-	mux.HandleFunc("POST "+path, createOrder(repository))
-	mux.HandleFunc("GET "+path, listOrders(repository))
-	mux.HandleFunc("GET "+path+"/{id}", getOrder(repository))
-	mux.HandleFunc("PUT "+path+"/{id}", updateOrder(repository))
-	mux.HandleFunc("PATCH "+path+"/{id}", updateOrder(repository))
-	mux.HandleFunc("DELETE "+path+"/{id}", deleteOrder(repository))
+func registerOrderRoutes(mux *http.ServeMux, path string, repository orders.Repository, authService *auth.Service) {
+	mux.Handle("POST "+path, protectedHandler(authService, createOrder(repository)))
+	mux.Handle(path, protectedMethodHandler(authService))
+	mux.Handle("GET "+path, protectedHandler(authService, listOrders(repository)))
+	mux.Handle("GET "+path+"/{id}", protectedHandler(authService, getOrder(repository)))
+	mux.Handle("PUT "+path+"/{id}", protectedHandler(authService, updateOrder(repository)))
+	mux.Handle("PATCH "+path+"/{id}", protectedHandler(authService, updateOrder(repository)))
+	mux.Handle("DELETE "+path+"/{id}", protectedHandler(authService, deleteOrder(repository)))
+	mux.Handle(path+"/{id}", protectedMethodHandler(authService))
 }
 
 func health(w http.ResponseWriter, _ *http.Request) {
@@ -116,16 +241,11 @@ func health(w http.ResponseWriter, _ *http.Request) {
 }
 
 func notFound(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusNotFound)
-	if err := json.NewEncoder(w).Encode(map[string]map[string]string{
-		"error": {
-			"code":    "not_found",
-			"message": "route not found",
-		},
-	}); err != nil {
-		log.Printf("encode not-found response: %v", err)
-	}
+	writeError(w, http.StatusNotFound, "not_found", "route not found")
+}
+
+func methodNotAllowed(w http.ResponseWriter, _ *http.Request) {
+	writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 }
 
 type orderRequest struct {
@@ -134,6 +254,227 @@ type orderRequest struct {
 	Status       orders.Status `json:"status"`
 }
 
+type authRegisterRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+	Role     string `json:"role"`
+}
+
+type authLoginRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type evalActorsRequest struct {
+	Riders        int          `json:"riders"`
+	Restaurants   int          `json:"restaurants"`
+	Customers     int          `json:"customers"`
+	Near          evalLocation `json:"near"`
+	RiderCapacity int          `json:"rider_capacity"`
+}
+
+type evalLocation struct {
+	Lat float64 `json:"lat"`
+	Lng float64 `json:"lng"`
+}
+
+type evalRiderResponse struct {
+	ID       int64  `json:"id"`
+	Token    string `json:"token"`
+	Capacity int    `json:"capacity"`
+}
+
+type evalRestaurantResponse struct {
+	ID    int64  `json:"id"`
+	Token string `json:"token"`
+}
+
+type evalCustomerResponse struct {
+	ID    int64  `json:"id"`
+	Token string `json:"token"`
+}
+
+type evalActorsResponse struct {
+	Riders      []evalRiderResponse      `json:"riders"`
+	Restaurants []evalRestaurantResponse `json:"restaurants"`
+	Customers   []evalCustomerResponse   `json:"customers"`
+}
+
+type authUserResponse struct {
+	ID    int64     `json:"id"`
+	Email string    `json:"email"`
+	Role  auth.Role `json:"role"`
+}
+
+func registerUser(service *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var request authRegisterRequest
+		if err := decodeJSON(r, &request); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "request body is invalid")
+			return
+		}
+
+		user, err := service.Register(r.Context(), request.Email, request.Password, request.Role)
+		switch {
+		case errors.Is(err, auth.ErrInvalidEmail):
+			writeError(w, http.StatusBadRequest, "validation_error", "email is invalid")
+		case errors.Is(err, auth.ErrInvalidPassword):
+			writeError(w, http.StatusBadRequest, "validation_error", "password must be 8 to 72 bytes")
+		case errors.Is(err, auth.ErrInvalidRole):
+			writeError(w, http.StatusBadRequest, "validation_error", "role is invalid")
+		case errors.Is(err, auth.ErrAdminRegistration):
+			writeError(w, http.StatusForbidden, "forbidden", "admin registration is not allowed")
+		case errors.Is(err, auth.ErrEmailExists):
+			writeError(w, http.StatusConflict, "duplicate_email", "email is already registered")
+		case err != nil:
+			slog.ErrorContext(r.Context(), "register user failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "could not register user")
+		default:
+			writeJSON(w, http.StatusCreated, authUserResponse{
+				ID:    user.ID,
+				Email: user.Email,
+				Role:  user.Role,
+			})
+		}
+	}
+}
+
+func loginUser(service *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var request authLoginRequest
+		if err := decodeJSON(r, &request); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "request body is invalid")
+			return
+		}
+
+		token, err := service.Login(r.Context(), request.Email, request.Password)
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			writeError(w, http.StatusUnauthorized, "invalid_credentials", "invalid email or password")
+			return
+		}
+		if err != nil {
+			slog.ErrorContext(r.Context(), "user login failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal_error", "could not log in")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, struct {
+			Token string `json:"token"`
+		}{Token: token})
+	}
+}
+
+func createEvalActors(service *auth.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var request evalActorsRequest
+		if err := decodeJSON(r, &request); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "request body is invalid")
+			return
+		}
+		if request.Riders < 0 || request.Restaurants < 0 || request.Customers < 0 ||
+			request.Riders > 500 || request.Restaurants > 500 || request.Customers > 500 ||
+			request.Riders+request.Restaurants+request.Customers > 500 {
+			writeError(w, http.StatusBadRequest, "validation_error", "actor counts must be non-negative and total at most 500")
+			return
+		}
+		if request.RiderCapacity < 1 {
+			writeError(w, http.StatusBadRequest, "validation_error", "rider_capacity must be positive")
+			return
+		}
+		if request.Near.Lat < -90 || request.Near.Lat > 90 || request.Near.Lng < -180 || request.Near.Lng > 180 {
+			writeError(w, http.StatusBadRequest, "validation_error", "near location is invalid")
+			return
+		}
+
+		// TODO: Use request.Near in the location module for rider and restaurant locations.
+		response := evalActorsResponse{
+			Riders:      make([]evalRiderResponse, 0, request.Riders),
+			Restaurants: make([]evalRestaurantResponse, 0, request.Restaurants),
+			Customers:   make([]evalCustomerResponse, 0, request.Customers),
+		}
+
+		for index := 0; index < request.Riders; index++ {
+			email, password, err := randomEvalCredentials("rider", index)
+			if err != nil {
+				writeEvalInternalError(w, r, "create eval riders", err)
+				return
+			}
+			user, err := service.RegisterRider(r.Context(), email, password, request.RiderCapacity)
+			if err != nil {
+				writeEvalInternalError(w, r, "create eval rider", err)
+				return
+			}
+			token, err := service.Login(r.Context(), email, password)
+			if err != nil {
+				writeEvalInternalError(w, r, "login eval rider", err)
+				return
+			}
+			response.Riders = append(response.Riders, evalRiderResponse{
+				ID: user.ID, Token: token, Capacity: request.RiderCapacity,
+			})
+		}
+
+		for index := 0; index < request.Restaurants; index++ {
+			email, password, err := randomEvalCredentials("restaurant", index)
+			if err != nil {
+				writeEvalInternalError(w, r, "create eval restaurants", err)
+				return
+			}
+			user, err := service.Register(r.Context(), email, password, string(auth.RoleRestaurant))
+			if err != nil {
+				writeEvalInternalError(w, r, "create eval restaurant", err)
+				return
+			}
+			token, err := service.Login(r.Context(), email, password)
+			if err != nil {
+				writeEvalInternalError(w, r, "login eval restaurant", err)
+				return
+			}
+			response.Restaurants = append(response.Restaurants, evalRestaurantResponse{
+				ID: user.ID, Token: token,
+			})
+		}
+
+		for index := 0; index < request.Customers; index++ {
+			email, password, err := randomEvalCredentials("customer", index)
+			if err != nil {
+				writeEvalInternalError(w, r, "create eval customers", err)
+				return
+			}
+			user, err := service.Register(r.Context(), email, password, string(auth.RoleCustomer))
+			if err != nil {
+				writeEvalInternalError(w, r, "create eval customer", err)
+				return
+			}
+			token, err := service.Login(r.Context(), email, password)
+			if err != nil {
+				writeEvalInternalError(w, r, "login eval customer", err)
+				return
+			}
+			response.Customers = append(response.Customers, evalCustomerResponse{
+				ID: user.ID, Token: token,
+			})
+		}
+
+		writeJSON(w, http.StatusOK, response)
+	}
+}
+
+func randomEvalCredentials(role string, index int) (email string, password string, err error) {
+	randomBytes := make([]byte, 16)
+	if _, err := rand.Read(randomBytes); err != nil {
+		return "", "", err
+	}
+	randomID := hex.EncodeToString(randomBytes)
+	email = "eval-" + role + "-" + randomID + "@example.test"
+	password = hex.EncodeToString(randomBytes) + "Eval"
+	return email, password, nil
+}
+
+func writeEvalInternalError(w http.ResponseWriter, r *http.Request, operation string, err error) {
+	slog.ErrorContext(r.Context(), operation+" failed", "error", err)
+	writeError(w, http.StatusInternalServerError, "internal_error", "could not create evaluation actors")
+}
 func createOrder(repository orders.Repository) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		request, err := decodeOrderRequest(r)
@@ -282,19 +623,26 @@ func deleteOrder(repository orders.Repository) http.HandlerFunc {
 
 func decodeOrderRequest(r *http.Request) (orderRequest, error) {
 	var request orderRequest
+	if err := decodeJSON(r, &request); err != nil {
+		return orderRequest{}, err
+	}
+	return request, nil
+}
+
+func decodeJSON(r *http.Request, target any) error {
 	decoder := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxOrderRequestBytes))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		return orderRequest{}, err
+	if err := decoder.Decode(target); err != nil {
+		return err
 	}
 	var extra any
 	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		if err == nil {
-			return orderRequest{}, errors.New("request body must contain one JSON value")
+			return errors.New("request body must contain one JSON value")
 		}
-		return orderRequest{}, err
+		return err
 	}
-	return request, nil
+	return nil
 }
 
 func firstCustomer(values ...string) string {
@@ -314,11 +662,17 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	}
 }
 
+type errorResponse struct {
+	Error errorDetails `json:"error"`
+}
+
+type errorDetails struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 func writeError(w http.ResponseWriter, status int, code string, message string) {
-	writeJSON(w, status, map[string]map[string]string{
-		"error": {
-			"code":    code,
-			"message": message,
-		},
+	writeJSON(w, status, errorResponse{
+		Error: errorDetails{Code: code, Message: message},
 	})
 }

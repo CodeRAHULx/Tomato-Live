@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/CodeRAHULx/Tomato-Live/internal/auth"
 	"github.com/CodeRAHULx/Tomato-Live/internal/config"
 	"github.com/CodeRAHULx/Tomato-Live/internal/httpapi"
 	"github.com/CodeRAHULx/Tomato-Live/internal/storage/postgres"
@@ -49,9 +50,18 @@ func run() error {
 	}
 
 	repository := postgres.NewRepository(db)
+	authService, err := auth.NewService(repository, cfg.JWTSecret)
+	if err != nil {
+		return err
+	}
+	if cfg.AdminEmail != "" {
+		if err := authService.SeedAdmin(startupContext, cfg.AdminEmail, cfg.AdminPassword); err != nil {
+			return err
+		}
+	}
 	server := &http.Server{
 		Addr:              cfg.Address,
-		Handler:           httpapi.NewHandlerWithReadiness(repository, db.PingContext),
+		Handler:           httpapi.NewHandlerWithEval(repository, authService, cfg.EnableEval, db.PingContext),
 		MaxHeaderBytes:    1 << 20,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,

@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/CodeRAHULx/Tomato-Live/internal/auth"
 	"github.com/CodeRAHULx/Tomato-Live/internal/orders"
 )
 
@@ -109,5 +111,96 @@ func TestRepositoryPersistenceAndConcurrency(t *testing.T) {
 	replayAfterDelete, replayed, err := repository.CreateIdempotent(ctx, key, orders.Order{Customer: "Alice"})
 	if err != nil || !replayed || replayAfterDelete.ID != created.ID {
 		t.Fatalf("replay after delete = (%+v, %t, %v), want original response", replayAfterDelete, replayed, err)
+	}
+}
+
+func TestAuthSchemaConstraints(t *testing.T) {
+	databaseURL := os.Getenv("POSTGRES_TEST_URL")
+	if databaseURL == "" {
+		t.Skip("POSTGRES_TEST_URL is not configured")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	db, err := Open(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatalf("migrate test database: %v", err)
+	}
+
+	repository := NewRepository(db)
+	email := fmt.Sprintf("auth-schema-%d@example.test", time.Now().UnixNano())
+	user, err := repository.CreateRider(ctx, email, "not-a-real-bcrypt-hash", 4)
+	if err != nil {
+		t.Fatalf("create rider user: %v", err)
+	}
+	userID := user.ID
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM users WHERE id = $1`, userID); err != nil {
+			t.Errorf("clean up test user: %v", err)
+		}
+	})
+
+	var capacity int
+	if err := db.QueryRowContext(ctx,
+		`SELECT capacity FROM riders WHERE user_id = $1`,
+		userID,
+	).Scan(&capacity); err != nil {
+		t.Fatalf("insert rider: %v", err)
+	}
+	if capacity != 4 {
+		t.Fatalf("rider capacity = %d, want 4", capacity)
+	}
+	loadedUser, err := repository.GetUserByEmail(ctx, strings.ToUpper(email))
+	if err != nil || loadedUser.ID != userID || loadedUser.Role != auth.RoleRider {
+		t.Fatalf("loaded user = (%+v, %v), want original rider", loadedUser, err)
+	}
+	if _, err := repository.CreateUser(ctx, strings.ToUpper(email), "not-a-real-bcrypt-hash", auth.RoleCustomer); !errors.Is(err, auth.ErrEmailExists) {
+		t.Fatalf("duplicate user error = %v, want %v", err, auth.ErrEmailExists)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE riders SET capacity = 0 WHERE user_id = $1`, userID); err == nil {
+		t.Fatal("rider capacity 0 was accepted")
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO users (email, password_hash, role) VALUES ($1, $2, $3)`,
+		email+"-invalid-role", "not-a-real-bcrypt-hash", "superuser",
+	); err == nil {
+		t.Fatal("unsupported user role was accepted")
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO users (email, password_hash, role) VALUES ($1, $2, $3)`,
+		strings.ToUpper(email), "not-a-real-bcrypt-hash", "customer",
+	); err == nil {
+		t.Fatal("case-insensitive duplicate email was accepted")
+	}
+
+	adminEmail := fmt.Sprintf("auth-admin-%d@example.test", time.Now().UnixNano())
+	if err := repository.SeedAdmin(ctx, adminEmail, "not-a-real-bcrypt-hash"); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM users WHERE email = $1`, adminEmail); err != nil {
+			t.Errorf("clean up admin: %v", err)
+		}
+	})
+	if err := repository.SeedAdmin(ctx, adminEmail, "another-test-hash"); err != nil {
+		t.Fatalf("seed existing admin again: %v", err)
+	}
+	var adminCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE lower(email) = lower($1)`, adminEmail).Scan(&adminCount); err != nil {
+		t.Fatalf("count seeded admin: %v", err)
+	}
+	if adminCount != 1 {
+		t.Fatalf("admin count = %d, want 1", adminCount)
+	}
+	if err := repository.SeedAdmin(ctx, email, "not-a-real-bcrypt-hash"); !errors.Is(err, auth.ErrAdminConflict) {
+		t.Fatalf("admin seed collision error = %v, want %v", err, auth.ErrAdminConflict)
 	}
 }

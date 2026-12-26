@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CodeRAHULx/Tomato-Live/internal/auth"
 	"github.com/CodeRAHULx/Tomato-Live/internal/orders"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -18,11 +19,19 @@ import (
 //go:embed migrations/000001_orders.sql
 var initialMigration string
 
-const migrationVersion = 1
+//go:embed migrations/000002_auth.sql
+var authMigration string
+
+//go:embed migrations/000003_order_checkout.sql
+var orderCheckoutMigration string
+
+const migrationVersion = 3
 
 type Repository struct {
 	db *sql.DB
 }
+
+var _ auth.UserRepository = (*Repository)(nil)
 
 func Open(ctx context.Context, databaseURL string) (*sql.DB, error) {
 	db, err := sql.Open("pgx", databaseURL)
@@ -45,6 +54,129 @@ func NewRepository(db *sql.DB) *Repository {
 	return &Repository{db: db}
 }
 
+func (repository *Repository) CreateUser(ctx context.Context, email string, passwordHash string, role auth.Role) (auth.User, error) {
+	tx, err := repository.db.BeginTx(ctx, nil)
+	if err != nil {
+		return auth.User{}, fmt.Errorf("begin user creation: %w", err)
+	}
+	defer tx.Rollback()
+
+	var user auth.User
+	err = tx.QueryRowContext(ctx,
+		`INSERT INTO users (email, password_hash, role)
+		 VALUES ($1, $2, $3)
+		 RETURNING id, email, password_hash, role`,
+		email, passwordHash, role,
+	).Scan(&user.ID, &user.Email, &user.PasswordHash, &user.Role)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return auth.User{}, auth.ErrEmailExists
+		}
+		return auth.User{}, fmt.Errorf("insert user: %w", err)
+	}
+	if user.Role == auth.RoleRider {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO riders (user_id) VALUES ($1)`, user.ID); err != nil {
+			return auth.User{}, fmt.Errorf("create rider record: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return auth.User{}, fmt.Errorf("commit user creation: %w", err)
+	}
+	return user, nil
+}
+
+func (repository *Repository) GetUserByEmail(ctx context.Context, email string) (auth.User, error) {
+	var user auth.User
+	err := repository.db.QueryRowContext(ctx,
+		`SELECT id, email, password_hash, role FROM users WHERE lower(email) = lower($1)`,
+		email,
+	).Scan(&user.ID, &user.Email, &user.PasswordHash, &user.Role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return auth.User{}, auth.ErrUserNotFound
+	}
+	if err != nil {
+		return auth.User{}, fmt.Errorf("select user by email: %w", err)
+	}
+	return user, nil
+}
+
+func (repository *Repository) CreateRider(ctx context.Context, email string, passwordHash string, capacity int) (auth.User, error) {
+	tx, err := repository.db.BeginTx(ctx, nil)
+	if err != nil {
+		return auth.User{}, fmt.Errorf("begin rider creation: %w", err)
+	}
+	defer tx.Rollback()
+
+	var user auth.User
+	err = tx.QueryRowContext(ctx,
+		`INSERT INTO users (email, password_hash, role)
+		 VALUES ($1, $2, $3)
+		 RETURNING id, email, password_hash, role`,
+		email, passwordHash, auth.RoleRider,
+	).Scan(&user.ID, &user.Email, &user.PasswordHash, &user.Role)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return auth.User{}, auth.ErrEmailExists
+		}
+		return auth.User{}, fmt.Errorf("insert rider user: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO riders (user_id, capacity) VALUES ($1, $2)`,
+		user.ID, capacity,
+	); err != nil {
+		return auth.User{}, fmt.Errorf("create rider record: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return auth.User{}, fmt.Errorf("commit rider creation: %w", err)
+	}
+	return user, nil
+}
+
+func (repository *Repository) SeedAdmin(ctx context.Context, email string, passwordHash string) error {
+	tx, err := repository.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin admin seed: %w", err)
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx,
+		`INSERT INTO users (email, password_hash, role)
+		 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+		email, passwordHash, auth.RoleAdmin,
+	)
+	if err != nil {
+		return fmt.Errorf("insert configured admin: %w", err)
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check configured admin insert: %w", err)
+	}
+	if inserted == 0 {
+		var existingRole auth.Role
+		if err := tx.QueryRowContext(ctx,
+			`SELECT role FROM users WHERE lower(email) = lower($1)`,
+			email,
+		).Scan(&existingRole); err != nil {
+			return fmt.Errorf("read configured admin: %w", err)
+		}
+		if existingRole != auth.RoleAdmin {
+			return auth.ErrAdminConflict
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit admin seed: %w", err)
+	}
+	return nil
+}
+
+func isUniqueViolation(err error) bool {
+	type sqlStateError interface {
+		SQLState() string
+	}
+	var stateError sqlStateError
+	return errors.As(err, &stateError) && stateError.SQLState() == "23505"
+}
+
 func Migrate(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -62,12 +194,6 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("create migration history: %w", err)
 	}
 
-	var applied bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM schema_migrations WHERE version = $1
-	)`, migrationVersion).Scan(&applied); err != nil {
-		return fmt.Errorf("read migration history: %w", err)
-	}
 	var newerVersion bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM schema_migrations WHERE version > $1
@@ -77,12 +203,29 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	if newerVersion {
 		return fmt.Errorf("database schema is newer than this application (supported version %d)", migrationVersion)
 	}
-	if !applied {
-		if _, err := tx.ExecContext(ctx, initialMigration); err != nil {
-			return fmt.Errorf("apply orders migration: %w", err)
+
+	for _, migration := range []struct {
+		version int
+		content string
+	}{
+		{version: 1, content: initialMigration},
+		{version: 2, content: authMigration},
+		{version: 3, content: orderCheckoutMigration},
+	} {
+		var applied bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM schema_migrations WHERE version = $1
+		)`, migration.version).Scan(&applied); err != nil {
+			return fmt.Errorf("read migration history for version %d: %w", migration.version, err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, migrationVersion); err != nil {
-			return fmt.Errorf("record orders migration: %w", err)
+		if applied {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, migration.content); err != nil {
+			return fmt.Errorf("apply database migration %d: %w", migration.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, migration.version); err != nil {
+			return fmt.Errorf("record database migration %d: %w", migration.version, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

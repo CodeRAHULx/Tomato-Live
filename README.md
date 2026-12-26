@@ -40,6 +40,9 @@ Order endpoints are available at both `/orders` and `/api/orders`.
 | --- | --- | --- |
 | `GET` | `/healthz` | Liveness; does not depend on the database |
 | `GET` | `/readyz` | Readiness; returns `503` if PostgreSQL is unavailable |
+| `POST` | `/api/auth/register` | Register a customer, restaurant, or rider |
+| `POST` | `/api/auth/login` | Verify credentials and return a 24-hour HS256 JWT |
+| `POST` | `/api/eval/actors` | When `ENABLE_EVAL=true`, create real test actors and return JWTs |
 | `POST` | `/orders` | Create an order; requires `Idempotency-Key` and a customer |
 | `GET` | `/orders` | List orders, default 50 and maximum 100 per page |
 | `GET` | `/orders/{id}` | Get an order |
@@ -67,6 +70,11 @@ curl -i -X POST http://localhost:8080/orders \
 ## Local development
 
 Requirements: Go 1.24+ and Docker Compose.
+
+Copy `.env.example` to `.env`, then set `POSTGRES_PASSWORD` and `JWT_SECRET`.
+Use URL-safe characters for the database password because Compose embeds it in
+`DATABASE_URL`. Use a randomly generated JWT secret of at least 32 bytes; do not commit `.env`.
+`ADMIN_EMAIL` and `ADMIN_PASSWORD` must either both be empty or both be set.
 
 ```sh
 docker compose up --build
@@ -110,3 +118,11 @@ requirements have been defined yet, so this service does not invent one.
 Idempotency records are retained indefinitely to avoid silently reusing a key
 and creating a duplicate order. Define a retention policy before enabling
 automated cleanup.
+
+The configured admin is seeded at startup only when both `ADMIN_EMAIL` and
+`ADMIN_PASSWORD` are set. Public admin registration is rejected. The login JWT
+contains the user ID and role and expires after 24 hours.
+
+**The order routes are not protected by authentication middleware yet.** Do not
+expose the service publicly until the authorization middleware and ownership
+checks are implemented and applied to protected routes.
