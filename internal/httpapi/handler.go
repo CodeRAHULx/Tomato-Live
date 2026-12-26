@@ -632,13 +632,16 @@ func updateRiderLocation(
 			writeError(w, http.StatusInternalServerError, "internal_error", "could not update rider location")
 			return
 		}
-		if trackingHub != nil {
+		if trackingHub != nil && trackingHub.HasSubscribers() {
 			if lister, ok := repository.(orders.ActiveOrderLister); ok {
 				activeOrders, listErr := lister.ActiveOrdersByRider(r.Context(), riderID)
 				if listErr != nil {
 					slog.WarnContext(r.Context(), "list active rider orders for tracking failed", "rider_id", riderID, "error", listErr)
 				} else {
 					for _, order := range activeOrders {
+						if trackingHub.SubscriberCount(order.ID) == 0 {
+							continue
+						}
 						event := BuildTrackingEvent(r.Context(), "location", order, store, dispatcher, &point)
 						trackingHub.Publish(order.ID, event)
 					}

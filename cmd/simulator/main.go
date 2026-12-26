@@ -77,6 +77,8 @@ type simConfig struct {
 	RiderCapacity int
 	OrderRate     int
 	PingInterval  time.Duration
+	PollInterval  time.Duration
+	Spread        time.Duration
 	Duration      time.Duration
 	CenterLat     float64
 	CenterLng     float64
@@ -119,8 +121,8 @@ func main() {
 		},
 	}
 
-	log.Printf("starting G2 simulator: base_url=%s riders=%d orders=%d capacity=%d ping_interval=%s",
-		cfg.BaseURL, cfg.Riders, cfg.Orders, cfg.RiderCapacity, cfg.PingInterval)
+	log.Printf("starting G2 simulator: base_url=%s riders=%d orders=%d capacity=%d ping_interval=%s poll_interval=%s spread=%s",
+		cfg.BaseURL, cfg.Riders, cfg.Orders, cfg.RiderCapacity, cfg.PingInterval, cfg.PollInterval, cfg.Spread)
 
 	actors, err := createActors(ctx, client, cfg)
 	if err != nil {
@@ -186,8 +188,10 @@ func parseFlags() simConfig {
 	flag.IntVar(&cfg.Restaurants, "restaurants", 4, "Number of restaurants")
 	flag.IntVar(&cfg.Customers, "customers", 20, "Number of customers")
 	flag.IntVar(&cfg.RiderCapacity, "rider-capacity", 3, "Capacity per rider")
-	flag.IntVar(&cfg.OrderRate, "order-concurrency", 16, "Concurrent order creation workers")
-	flag.DurationVar(&cfg.PingInterval, "ping-interval", 2*time.Second, "Rider location ping interval")
+	flag.IntVar(&cfg.OrderRate, "order-concurrency", 12, "Concurrent order creation workers")
+	flag.DurationVar(&cfg.PingInterval, "ping-interval", 5*time.Second, "Rider location ping interval")
+	flag.DurationVar(&cfg.PollInterval, "poll-interval", 750*time.Millisecond, "Rider offer poll interval")
+	flag.DurationVar(&cfg.Spread, "spread", 0, "Optional window over which to pace order creation (e.g. 75s)")
 	flag.DurationVar(&cfg.Duration, "duration", 90*time.Second, "Max simulation duration")
 	flag.Float64Var(&cfg.CenterLat, "lat", 26.8467, "City center latitude")
 	flag.Float64Var(&cfg.CenterLng, "lng", 80.9462, "City center longitude")
@@ -250,9 +254,19 @@ func runRiderLoop(
 	step := 0
 	sendPing(step)
 
+	// Stagger initial poll/ping phase per rider to avoid thundering-herd spikes.
+	jitter := time.Duration(idx%10) * (cfg.PollInterval / 10)
+	if jitter > 0 {
+		select {
+		case <-time.After(jitter):
+		case <-ctx.Done():
+			return
+		}
+	}
+
 	pingTicker := time.NewTicker(cfg.PingInterval)
 	defer pingTicker.Stop()
-	pollTicker := time.NewTicker(250 * time.Millisecond)
+	pollTicker := time.NewTicker(cfg.PollInterval)
 	defer pollTicker.Stop()
 
 	for {
@@ -361,10 +375,35 @@ func createAndReadyOrders(
 	metrics *simMetrics,
 ) {
 	jobs := make(chan int, cfg.Orders)
-	for i := 0; i < cfg.Orders; i++ {
-		jobs <- i
-	}
-	close(jobs)
+	go func() {
+		defer close(jobs)
+		if cfg.Spread <= 0 || cfg.Orders <= 1 {
+			for i := 0; i < cfg.Orders; i++ {
+				jobs <- i
+			}
+			return
+		}
+		interval := cfg.Spread / time.Duration(cfg.Orders)
+		if interval < time.Millisecond {
+			interval = time.Millisecond
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for i := 0; i < cfg.Orders; i++ {
+			select {
+			case jobs <- i:
+			case <-ctx.Done():
+				return
+			}
+			if i+1 < cfg.Orders {
+				select {
+				case <-ticker.C:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
 
 	workers := cfg.OrderRate
 	if workers < 1 {

@@ -9,10 +9,16 @@ import (
 
 func TestHubSlowClientAndCleanup(t *testing.T) {
 	hub := NewHub()
+	if hub.HasSubscribers() {
+		t.Fatalf("expected HasSubscribers() == false initially")
+	}
 	slowCh, slowUnsub := hub.Subscribe("1")
 	fastCh, fastUnsub := hub.Subscribe("1")
 	defer slowUnsub()
 
+	if !hub.HasSubscribers() {
+		t.Fatalf("expected HasSubscribers() == true with active subscribers")
+	}
 	if count := hub.SubscriberCount("1"); count != 2 {
 		t.Fatalf("subscriber count = %d, want 2", count)
 	}

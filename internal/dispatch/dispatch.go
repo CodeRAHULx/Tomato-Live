@@ -16,7 +16,7 @@ const (
 	DefaultRadiusKm      = 5.0
 	DefaultOfferTTL      = 30 * time.Second
 	DefaultMaxCandidates = 100
-	defaultWorkerCount   = 4
+	defaultWorkerCount   = 8
 	defaultQueueSize     = 4096
 )
 

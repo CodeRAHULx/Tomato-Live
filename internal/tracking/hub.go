@@ -106,6 +106,12 @@ func (hub *Hub) SubscriberCount(orderID string) int {
 	return len(hub.subscribers[orderID])
 }
 
+func (hub *Hub) HasSubscribers() bool {
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	return len(hub.subscribers) > 0
+}
+
 // HaversineKm returns straight-line great-circle distance in kilometers.
 func HaversineKm(a, b riders.Point) float64 {
 	lat1 := a.Lat * math.Pi / 180.0
