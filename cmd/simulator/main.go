@@ -177,13 +177,10 @@ func parseFlags() simConfig {
 		defaultBase = "http://localhost:8080"
 	}
 	defaultSecret := strings.TrimSpace(os.Getenv("PAYMENT_WEBHOOK_SECRET"))
-	if defaultSecret == "" {
-		defaultSecret = "whsec_aiopen_r2_test"
-	}
 
 	var cfg simConfig
 	flag.StringVar(&cfg.BaseURL, "base-url", defaultBase, "Tomato Live API base URL")
-	flag.StringVar(&cfg.WebhookSecret, "webhook-secret", defaultSecret, "Payment webhook HMAC secret")
+	flag.StringVar(&cfg.WebhookSecret, "webhook-secret", defaultSecret, "Payment webhook HMAC secret (or set PAYMENT_WEBHOOK_SECRET)")
 	flag.IntVar(&cfg.Riders, "riders", 100, "Number of moving riders to simulate")
 	flag.IntVar(&cfg.Orders, "orders", 200, "Number of orders to create and dispatch")
 	flag.IntVar(&cfg.Restaurants, "restaurants", 4, "Number of restaurants")
@@ -197,6 +194,9 @@ func parseFlags() simConfig {
 	flag.Parse()
 
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	if strings.TrimSpace(cfg.WebhookSecret) == "" {
+		log.Fatal("PAYMENT_WEBHOOK_SECRET or -webhook-secret is required")
+	}
 	return cfg
 }
 

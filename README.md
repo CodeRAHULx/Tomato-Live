@@ -1,5 +1,7 @@
 # Tomato Live API
 
+**Live URL:** not deployed yet
+
 A production Go HTTP backend for restaurant ordering, real-time rider location
 ingestion, asynchronous rider dispatch, signed payment webhooks, SSE live
 order tracking, and Gemini-grounded customer support.
@@ -8,6 +10,32 @@ See [ARCHITECTURE.md](file:///d:/Tomato-Live/ARCHITECTURE.md) for system diagram
 concurrency invariants, and failure-mode design, and open `/docs` (or
 [openapi.yaml](file:///d:/Tomato-Live/openapi.yaml)) for the full OpenAPI 3.1
 contract.
+
+## Folder Structure
+
+```text
+.
+├── cmd/
+│   ├── api/            # HTTP API server + embedded migrations + background workers
+│   └── simulator/      # Configurable G2 load & moving-rider dispatch simulator
+├── internal/
+│   ├── auth/           # Registration, bcrypt login, HS256 JWT, RBAC middleware
+│   ├── config/         # Environment config parsing & production SSL validation
+│   ├── dispatch/       # Bounded async dispatch queue, worker pool, 1s sweeper
+│   ├── httpapi/        # Routes, handlers, rate limiter, SSE /track, /docs Swagger UI
+│   ├── orders/         # Order domain model, state transitions, idempotency hash
+│   ├── riders/         # Redis GEO + ZSET 60s online rider store & cleanup worker
+│   ├── storage/
+│   │   └── postgres/   # pgx/v5 repository + embedded SQL migrations (000001-000006)
+│   ├── support/        # Gemini tool-calling client, template fallback, delay rules
+│   └── tracking/       # Single-instance SSE hub & Haversine 20 km/h ETA calculator
+├── .github/workflows/  # GitHub Actions CI (go test -race, go vet, go build, docker)
+├── Dockerfile          # Multi-stage distroless non-root image
+├── compose.yaml        # Local PostgreSQL 17 + Redis 7 + API stack
+├── openapi.yaml        # OpenAPI 3.1 specification
+├── README.md
+└── ARCHITECTURE.md
+```
 
 ## Technology Stack
 
@@ -76,6 +104,38 @@ contract.
   - from `READY` by admin.
   Cancelling cancels pending/accepted `dispatch_offers` and clears `rider_id`. Once `PICKED_UP` or terminal (`DELIVERED`/`CANCELLED`), cancellation and reopening are rejected.
 
+### Endpoint Request & Response Examples
+
+- **Health & Readiness (`GET /healthz`, `GET /readyz`, public):**
+  - `GET /readyz` -> `200 OK` `{"status":"ready"}`
+- **Register & Login (`POST /api/auth/register`, `POST /api/auth/login`, public IP-limited):**
+  - Request: `{"email":"cust@example.com","password":"Password123!","role":"customer"}` -> `201 Created` `{"id":1,"email":"cust@example.com","role":"customer"}`
+  - Login: `{"email":"cust@example.com","password":"Password123!"}` -> `200 OK` `{"token":"<jwt>"}`
+- **Create Order (`POST /api/orders`, `customer`/`admin` JWT, `Idempotency-Key` header):**
+  - Request: `{"customer":"Alice","restaurant_id":2,"delivery_lat":26.85,"delivery_lng":80.95,"total":250}` -> `201 Created` `{"id":"1","status":"PLACED","total":250,...}`
+- **Get Order (`GET /api/orders/{id}`, owner/`admin` JWT):**
+  - Response: `200 OK` `{"id":"1","status":"PLACED","total":250,...}`
+- **List Orders (`GET /api/orders`, authenticated):**
+  - Response: `200 OK` `[{"id":"1","status":"PLACED","total":250,...}]` (scoped to caller; `X-Next-Cursor` header when paginated)
+- **Payment Webhook (`POST /api/payments/webhook`, `X-Signature: t=<unix>,v1=<hex-hmac>`):**
+  - Request: `{"id":"evt_1","type":"payment.succeeded","data":{"order_id":"1","amount":250}}` -> `200 OK` `{"order":{"id":"1","paid_at":"..."},"replayed":false}`
+- **Update Order Status (`POST /api/orders/{id}/status`, `PATCH`/`PUT /api/orders/{id}`, role & owner JWT):**
+  - Request: `{"status":"ACCEPTED"}` (then `{"status":"READY"}` by restaurant; `{"status":"PICKED_UP"}` / `{"status":"DELIVERED"}` by assigned rider) -> `200 OK` `{"id":"1","status":"READY",...}`
+- **Delete Order (`DELETE /api/orders/{id}`, `admin` JWT):**
+  - Response: `204 No Content`
+- **Restaurant & Rider Locations (`POST/PUT /api/restaurants/{id}/location`, `POST /api/riders/{id}/location`):**
+  - Request: `{"lat":26.8467,"lng":80.9462}` -> `200 OK` `{"status":"ok"}`
+- **Rider Offers & Accept/Decline (`GET /api/riders/{id}/offers`, `POST /api/riders/{id}/offers/{offerId}/accept|decline`, `POST /api/dispatch/offers/{offerId}/accept|decline`):**
+  - `GET /api/riders/{id}/offers` -> `200 OK` `{"offers":[{"offer_id":"1","order_id":"1",...}]}`
+  - `POST .../accept` -> `200 OK` `{"order":{...},"offer":{"status":"ACCEPTED",...}}`
+- **Dispatch Trigger & History (`POST /api/orders/{id}/dispatch`, `GET /api/orders/{id}/dispatch`):**
+  - `POST` -> `202 Accepted` `{"status":"queued"}` ; `GET` -> `200 OK` `{"offers":[...]}`
+- **Live SSE Tracking (`GET /api/orders/{id}/track`, order `customer` JWT):**
+  - Stream events: `id: 1\nevent: status\ndata: {"order_id":"1","status":"READY","eta_seconds":300,"eta_type":"delivery",...}\n\n`
+- **AI Support & Admin Delays (`POST /api/support/ask` customer JWT, `GET /api/admin/orders/delays` admin JWT):**
+  - `POST /api/support/ask` `{"order_id":"1","question":"Where is my order?"}` -> `200 OK` `{"answer":"...","status":"READY"}`
+  - `GET /api/admin/orders/delays` -> `200 OK` `{"orders":[{"order_id":"1","status":"READY","delay_reason":"none",...}]}`
+
 ## Setup & Running Locally
 
 ### Requirements
@@ -84,11 +144,13 @@ contract.
 
 ### Environment Configuration
 Copy [`.env.example`](file:///d:/Tomato-Live/.env.example) to `.env` and set required values (never commit `.env`):
+- `TOMATO_ENV` (`production` default; `development` allows local Postgres without `sslmode=verify-full`), `TOMATO_ADDR` (`:8080` default)
 - `POSTGRES_PASSWORD`, `DATABASE_URL` (`sslmode=verify-full` required when `TOMATO_ENV=production`)
 - `REDIS_URL` (e.g. `redis://localhost:6379`)
 - `JWT_SECRET` (random secret >= 32 bytes)
-- `PAYMENT_WEBHOOK_SECRET` (required for `/api/payments/webhook` signature verification)
+- `PAYMENT_WEBHOOK_SECRET` (required for `/api/payments/webhook` signature verification and `cmd/simulator`)
 - `GEMINI_API_KEY`, `GEMINI_MODEL` (optional; defaults to `gemini-3.5-flash-lite`; falls back to factual template when unset or on API error)
+- `SIMULATOR_BASE_URL` (optional; defaults to `http://localhost:8080` for `cmd/simulator`)
 - Optional: `ADMIN_EMAIL` & `ADMIN_PASSWORD` (set together to seed admin on startup), `ENABLE_EVAL=false`, `DISPATCH_RADIUS_KM=5`, `DISPATCH_OFFER_TTL=30s`, `RATE_LIMIT_AUTH_PER_MINUTE=10`, `RATE_LIMIT_SUPPORT_PER_MINUTE=5`.
 
 ### Database Migrations & Starting the Server + Background Workers
@@ -102,6 +164,22 @@ curl http://localhost:8080/readyz
 # Or directly with Go
 go run ./cmd/api
 ```
+
+### Working Test Logins (Register & Login)
+Register a `customer`, `restaurant`, or `rider` account and exchange credentials for a 24h JWT:
+
+```sh
+# 1. Register a customer (or role: "restaurant" / "rider")
+curl -s -X POST http://localhost:8080/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email":"alice@example.com","password":"Password123!","role":"customer"}'
+
+# 2. Login to get a Bearer JWT
+curl -s -X POST http://localhost:8080/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"alice@example.com","password":"Password123!"}'
+```
+For `admin` access, configure `ADMIN_EMAIL` and `ADMIN_PASSWORD` in `.env` (never committed) before starting the API, then call `POST /api/auth/login` with those credentials.
 
 ### Evaluator Test Actors (`ENABLE_EVAL=true`)
 When `ENABLE_EVAL=true` is configured intentionally for evaluation, generate real persisted riders (with initial Redis GPS pings near `near`), restaurants (with pickup coordinates), and customers along with working JWTs:
@@ -150,6 +228,9 @@ The base URL can also be configured via `SIMULATOR_BASE_URL` (and webhook secret
   - With delivery coordinates: `eta` (`eta_type: "delivery"`) uses rider -> restaurant -> customer before pickup, and rider -> customer after pickup.
   - Missing rider, missing rider location, or terminal status: `eta` is `null`.
 - **Single-instance SSE hub**: `GET /api/orders/{id}/track` uses an in-process hub with buffered non-blocking channels (`16`) and 15s heartbeats; horizontal scaling across multiple API instances requires replacing the hub with Redis Pub/Sub.
+- **Fixed operational assumptions (not env-configured)**:
+  - Rider online liveness window: `60s` (`riders.OnlineWindow`, Redis `ZSET` score cutoff; stale entries evicted every `10s`).
+  - Tracking ETA speed: `20 km/h` (`tracking.RiderSpeedKmH`, straight-line Haversine distance).
 
 ### M7 Support Assistant & Delay Rules (Assumptions)
 - **Request body**: `POST /api/support/ask` accepts `{"order_id","question"}` (`question` trimmed, max 500 characters).
