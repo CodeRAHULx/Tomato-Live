@@ -1,6 +1,6 @@
 # Tomato Live API
 
-**Live URL:** not deployed yet
+**Live URL:** https://tomato-live-api-lgnh.onrender.com (Swagger UI: https://tomato-live-api-lgnh.onrender.com/docs)
 
 A production Go HTTP backend for restaurant ordering, real-time rider location
 ingestion, asynchronous rider dispatch, signed payment webhooks, SSE live
