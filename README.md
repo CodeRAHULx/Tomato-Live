@@ -29,6 +29,7 @@ contract.
 | **M6** | Signed payment webhook (`POST /api/payments/webhook`), raw-body HMAC + 5m skew check, transactional idempotency | Implemented |
 | **M7** | AI support (`POST /api/support/ask`) via Gemini read-only tools + fallback, deterministic delay rules (`GET /api/admin/orders/delays`) | Implemented |
 | **Bonus** | Fixed-window rate limiting on auth (per IP) and `/api/support/ask` (per user) with `429` + `Retry-After` | Implemented |
+| **G2 Sim** | Configurable HTTP load & dispatch simulator (`cmd/simulator`: 100 moving riders, 200+ orders, safety/latency checks) | Implemented |
 | **Docs** | Interactive OpenAPI UI at `GET /docs`, spec at `GET /openapi.yaml`, [ARCHITECTURE.md](file:///d:/Tomato-Live/ARCHITECTURE.md) | Implemented |
 
 ## API Endpoints & Documentation
@@ -87,7 +88,7 @@ Copy [`.env.example`](file:///d:/Tomato-Live/.env.example) to `.env` and set req
 - `REDIS_URL` (e.g. `redis://localhost:6379`)
 - `JWT_SECRET` (random secret >= 32 bytes)
 - `PAYMENT_WEBHOOK_SECRET` (required for `/api/payments/webhook` signature verification)
-- `GEMINI_API_KEY`, `GEMINI_MODEL` (optional; defaults to `gemini-2.5-flash`; falls back to factual template when unset or on API error)
+- `GEMINI_API_KEY`, `GEMINI_MODEL` (optional; defaults to `gemini-3.5-flash-lite`; falls back to factual template when unset or on API error)
 - Optional: `ADMIN_EMAIL` & `ADMIN_PASSWORD` (set together to seed admin on startup), `ENABLE_EVAL=false`, `DISPATCH_RADIUS_KM=5`, `DISPATCH_OFFER_TTL=30s`, `RATE_LIMIT_AUTH_PER_MINUTE=10`, `RATE_LIMIT_SUPPORT_PER_MINUTE=5`.
 
 ### Database Migrations & Starting the Server + Background Workers
@@ -132,6 +133,14 @@ REDIS_TEST_URL="redis://localhost:6379" \
 go test -v -count=1 ./...
 ```
 
+### G2 Load & Dispatch Simulator (`cmd/simulator`)
+With the API server running and `ENABLE_EVAL=true`:
+
+```sh
+go run ./cmd/simulator -base-url http://localhost:8080 -riders 100 -orders 200 -duration 90s
+```
+The base URL can also be configured via `SIMULATOR_BASE_URL` (and webhook secret via `PAYMENT_WEBHOOK_SECRET` or `-webhook-secret`). It creates actors via `/api/eval/actors`, runs moving rider GPS ping & offer-acceptance loops, creates/pays/accepts/readies orders, and verifies zero double assignments and zero capacity violations.
+
 ## Assumptions & Documented Trade-offs
 
 ### M5 Tracking & Delivery Coordinates (Assumptions)
@@ -169,4 +178,8 @@ go test -v -count=1 ./...
 
 ## AI Usage Log
 
-- AI coding assistants were used during implementation and auditing for Go code scaffolding, SQL migration design, concurrency/security edge-case analysis, stress/integration test generation, and OpenAPI/architecture documentation. All generated code and invariants were verified directly via compiler checks (`go vet`, `go build`) and automated tests against live PostgreSQL 16 and Redis 7 containers.
+- AI coding assistants (Antigravity / Gemini) were used during implementation, auditing, and verification for:
+  - Go package scaffolding (`auth`, `orders`, `riders`, `dispatch`, `tracking`, `support`, `httpapi`), PostgreSQL migrations (`000001`–`000006`), and OpenAPI/architecture documentation.
+  - Debugging Gemini 3.5 tool-calling round-trips (`thoughtSignature` preservation in `internal/support/gemini.go` and defaulting to `gemini-3.5-flash-lite`).
+  - Building the configurable G2 HTTP simulator (`cmd/simulator/main.go`) and increasing `cmd/api/main.go` `WriteTimeout` to 60s so `/api/eval/actors` with 100+ actors does not time out.
+- All generated code and safety invariants were verified directly by running `go vet ./...`, `go build ./...`, `go test -count=1 ./...` against live PostgreSQL 16 and Redis 7 containers, a live `GEMINI_API_KEY` tool-calling test (`TestLiveGeminiSupportQuestion`), and a local G2 simulation (100 moving riders, 200 orders, 0 double assignments, 0 capacity violations).

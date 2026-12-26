@@ -15,7 +15,7 @@ import (
 const (
 	DefaultDispatchRadiusKm     = 5.0
 	DefaultDispatchOfferTTL     = 30 * time.Second
-	DefaultGeminiModel          = "gemini-2.5-flash"
+	DefaultGeminiModel          = "gemini-3.5-flash-lite"
 	DefaultAuthRateLimitPerMin  = 10
 	DefaultSupportRateLimitPerM = 5
 )

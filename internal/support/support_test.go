@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -230,8 +231,43 @@ func TestSupportAskToolsFallbackAndPromptInjection(t *testing.T) {
 		t.Cleanup(rateLimitServer.Close)
 		client.endpoint = rateLimitServer.URL
 		fallbackResp := svc.Ask(context.Background(), order, "Where is my order?")
-		if !strings.Contains(fallbackResp.Answer, "Order 101 is currently READY") {
+		if !strings.Contains(fallbackResp.Answer, "Order 101 is currently READY") || !fallbackResp.UsedFallback {
 			t.Fatalf("fallback on 429 = %+v", fallbackResp)
 		}
 	})
+}
+
+func TestLiveGeminiSupportQuestion(t *testing.T) {
+	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+	if apiKey == "" {
+		t.Skip("GEMINI_API_KEY is not configured")
+	}
+	model := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
+	if model == "" {
+		model = "gemini-3.5-flash-lite"
+	}
+
+	now := time.Now().UTC()
+	paidAt := now.Add(-6 * time.Minute)
+	riderID := int64(7)
+	order := orders.Order{
+		ID:        "101",
+		Customer:  "Alice",
+		Status:    orders.StatusReady,
+		PaidAt:    &paidAt,
+		RiderID:   &riderID,
+		CreatedAt: now.Add(-15 * time.Minute),
+		UpdatedAt: now.Add(-2 * time.Minute),
+	}
+
+	client := NewGeminiClient(apiKey, model)
+	svc := NewService(nil, nil, client)
+	resp := svc.Ask(context.Background(), order, "Where is my order and why is it taking time?")
+	if resp.UsedFallback {
+		t.Fatalf("expected live Gemini response, got fallback template: %q", resp.Answer)
+	}
+	if resp.Status != order.Status {
+		t.Fatalf("status = %q, want DB status %q", resp.Status, order.Status)
+	}
+	t.Logf("Gemini live answer (status=%s, used_fallback=%t): %s", resp.Status, resp.UsedFallback, resp.Answer)
 }

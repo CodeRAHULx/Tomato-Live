@@ -56,6 +56,8 @@ type geminiContent struct {
 
 type geminiPart struct {
 	Text             string                  `json:"text,omitempty"`
+	Thought          bool                    `json:"thought,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
 }
@@ -166,7 +168,7 @@ func (client *GeminiClient) Ask(
 						Response: asMap,
 					},
 				})
-			} else if strings.TrimSpace(part.Text) != "" {
+			} else if !part.Thought && strings.TrimSpace(part.Text) != "" {
 				textParts = append(textParts, strings.TrimSpace(part.Text))
 			}
 		}

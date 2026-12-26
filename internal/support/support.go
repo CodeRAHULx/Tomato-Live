@@ -59,8 +59,9 @@ type AIClient interface {
 }
 
 type AskResponse struct {
-	Answer string        `json:"answer"`
-	Status orders.Status `json:"status"`
+	Answer       string        `json:"answer"`
+	Status       orders.Status `json:"status"`
+	UsedFallback bool          `json:"-"`
 }
 
 type OrderDelay struct {
@@ -162,8 +163,9 @@ func (service *Service) Ask(ctx context.Context, order orders.Order, question st
 
 	delayReason := ClassifyDelay(order, service.thresholds, service.clock())
 	return AskResponse{
-		Answer: buildTemplateAnswer(order, statusData, etaData, delayReason),
-		Status: order.Status,
+		Answer:       buildTemplateAnswer(order, statusData, etaData, delayReason),
+		Status:       order.Status,
+		UsedFallback: true,
 	}
 }
 
