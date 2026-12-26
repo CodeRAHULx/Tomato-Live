@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -41,7 +42,7 @@ func run() error {
 	startupContext, cancelStartup := context.WithTimeout(signals, 15*time.Second)
 	defer cancelStartup()
 
-	db, err := postgres.Open(startupContext, cfg.DatabaseURL)
+	db, err := openPostgresWithRetry(startupContext, cfg.DatabaseURL)
 	if err != nil {
 		return err
 	}
@@ -150,4 +151,21 @@ func run() error {
 		}
 	}
 	return nil
+}
+
+func openPostgresWithRetry(ctx context.Context, databaseURL string) (*sql.DB, error) {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		db, err := postgres.Open(ctx, databaseURL)
+		if err == nil {
+			return db, nil
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return nil, lastErr
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	return nil, lastErr
 }

@@ -3,6 +3,7 @@ package riders
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
@@ -45,11 +46,15 @@ func Open(redisURL string) (*Store, error) {
 		return nil, err
 	}
 	client := redis.NewClient(options)
-	if err := client.Ping(context.Background()).Err(); err != nil {
-		_ = client.Close()
-		return nil, err
+	var errPing error
+	for attempt := 0; attempt < 5; attempt++ {
+		if errPing = client.Ping(context.Background()).Err(); errPing == nil {
+			return &Store{client: client}, nil
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
-	return &Store{client: client}, nil
+	_ = client.Close()
+	return nil, fmt.Errorf("connect to Redis: %w", errPing)
 }
 
 func NewStore(client *redis.Client) *Store {
